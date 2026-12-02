@@ -1,3 +1,64 @@
+Business Source License 1.1
+
+Parameters
+
+Licensor: Matthew C. / Orcein Labs
+Licensed Work: Gesso
+Change Date: November 10, 2030
+Change License: Apache License, Version 2.0
+
+Additional Use Grant (PolyForm Small Business Exemption):
+
+You may make use of the Licensed Work (including copying, modifying, and
+distributing it) free of charge, provided that:
+1. You are an individual, hobbyist, student, educator, researcher, or non-profit entity; OR
+2. Your organization, together with its affiliates, has aggregate annual
+   gross revenues of less than $1,000,000 USD; OR
+3. Any commercial game, software application, or product developed using or
+   incorporating the Licensed Work has grossed less than $1,000,000 USD in
+   total aggregate lifetime revenue.
+
+Use of the Licensed Work beyond these permitted uses requires a commercial license
+from the Licensor. For inquiries regarding commercial licensing, custom integration,
+or enterprise support, contact Matthew C. / Orcein Labs.
+
+----------------------------------------------------------------------
+
+Terms
+
+The Licensor hereby grants you the right to copy, modify, create derivative
+works, redistribute, and make non-production use of the Licensed Work. The
+Licensor may make an Additional Use Grant, above, permitting limited
+production use.
+
+Effective on the Change Date, or the fourth anniversary of the first publicly
+available distribution of a specific version of the Licensed Work under this
+License, whichever comes first, the Licensor hereby grants you rights under the
+terms of the Change License, and the rights granted in the original License,
+including the Additional Use Grant, will automatically terminate with respect
+to that version of the Licensed Work.
+
+To the extent that you produce works based on the Licensed Work ("Derivative
+Works"), you must:
+1. Retain all copyright, patent, trademark, and attribution notices from the
+   Licensed Work;
+2. Comply with all conditions of this License, including the Change Date and
+   Change License, on the Derivative Works, except for Derivative Works that
+   only compile with, link with, or run the Licensed Work without modifying it;
+3. Clearly indicate on the Derivative Works that they are based on the
+   Licensed Work; and
+4. Include a copy of this License in any redistribution of the Derivative Works.
+
+DISCLAIMER OF WARRANTY AND LIMITATION OF LIABILITY:
+THE LICENSED WORK IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY, FITNESS
+FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE LICENSOR BE
+LIABLE FOR ANY CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION OF
+CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR IN CONNECTION WITH THE
+LICENSED WORK OR THE USE OR OTHER DEALINGS IN THE LICENSED WORK.
+
+----------------------------------------------------------------------
+Change License Text
 
                                  Apache License
                            Version 2.0, January 2004
@@ -156,7 +217,7 @@
       unless required by applicable law (such as deliberate and grossly
       negligent acts) or agreed to in writing, shall any Contributor be
       liable to You for damages, including any direct, indirect, special,
-      incidental, or consequential damages of any character arising as a
+      incidental, or exemplary damages of any character arising as a
       result of this License or out of the use or inability to use the
       Work (including but not limited to damages for loss of goodwill,
       work stoppage, computer failure or malfunction, or any and all
@@ -175,28 +236,3 @@
       of your accepting any such warranty or additional liability.
 
    END OF TERMS AND CONDITIONS
-
-   APPENDIX: How to apply the Apache License to your work.
-
-      To apply the Apache License to your work, attach the following
-      boilerplate notice, with the fields enclosed by brackets "[]"
-      replaced with your own identifying information. (Don't include
-      the brackets!)  The text should be enclosed in the appropriate
-      comment syntax for the file format. We also recommend that a
-      file or class name and description of purpose be included on the
-      same "printed page" as the copyright notice for easier
-      identification within third-party archives.
-
-   Copyright [yyyy] [name of copyright owner]
-
-   Licensed under the Apache License, Version 2.0 (the "License");
-   you may not use this file except in compliance with the License.
-   You may obtain a copy of the License at
-
-       http://www.apache.org/licenses/LICENSE-2.0
-
-   Unless required by applicable law or agreed to in writing, software
-   distributed under the License is distributed on an "AS IS" BASIS,
-   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-   See the License for the specific language governing permissions and
-   limitations under the License.

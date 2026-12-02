@@ -241,4 +241,4 @@ The SmolLM2 gates need `config.json`, `model.safetensors` (or the shard index),
 
 ## License
 
-Apache License 2.0. See [LICENSE](LICENSE).
+Business Source License 1.1 (BSL 1.1) with PolyForm Small Business Exemption. Free for individuals, researchers, and organizations/games grossing under $1,000,000 USD. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
