@@ -241,6 +241,7 @@ calls failed; a failure leaves that slab to fault lazily.
 """
 function _prefault_host_experts!(blocks)
     Sys.islinux() || return (slabs=0, failed=0)
+    env_disabled(:prefault) && return (slabs=0, failed=0)
     slabs = GgufQuantSlice[]
     for bt in blocks, k in _HOST_EXPERT_KEYS
         haskey(bt, k) || continue
