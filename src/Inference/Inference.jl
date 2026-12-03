@@ -1690,11 +1690,20 @@ end
 # from this factory may outlive the step that asked for it.
 _decode_zeros_like(backend, tensors) = _zeros_like_factory(backend, tensors)
 
-function _zeros_like_factory(backend, tensors)
+struct _ZerosLike{S, T}
+    proto::S
+end
+(z::_ZerosLike{S, T})(dims::NTuple{N, Int}) where {S, T, N} =
+    _fill_zero!(similar(z.proto, T, dims))
+
+@inline function _zeros_like_factory(backend, tensors)
+    es = tensors.embedding.storage
+    if es isa AbstractArray && eltype(es) !== Float16
+        return _ZerosLike{typeof(es), eltype(es)}(es)
+    end
     s = _first_array_storage(tensors)
     if s !== nothing
-        T = eltype(s)
-        return (dims::Tuple{Vararg{Int}}) -> _fill_zero!(similar(s, T, dims))
+        return _ZerosLike{typeof(s), eltype(s)}(s)
     end
     return _fallback_zeros_factory(backend)
 end

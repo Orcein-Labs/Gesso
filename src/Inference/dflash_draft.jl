@@ -14,15 +14,15 @@
 # never hold block rows. The target's lm_head reads block rows 2..B, and a top-k
 # selector walks a predecessor/successor chain over those candidates.
 
-mutable struct DFlashDraft
-    target::Any              # target tensors: embedding (EmbeddingTable), lm_head (ProjectionWeight), blocks
-    layers::Vector{Any} # per draft block: NamedTuple of norms, projections and conv bases
-    fc::Any                  # ProjectionWeight (dim, n_target*dim)
-    enc_norm::Any            # FrozenParameter (dim): enc.output_norm, applied to fc's output
-    output_norm::Any         # FrozenParameter (dim): applied to the block before the lm_head
-    sel_hidden::Any          # ProjectionWeight (rank, dim): selector gate
-    sel_pred::Any            # EmbeddingTable (vocab_d, rank): predecessor rows
-    sel_succ::Any            # EmbeddingTable (vocab_d, rank): successor rows
+mutable struct DFlashDraft{Tgt, L, FC, EN, ON, SH, SP, SS, C, Z}
+    target::Tgt              # target tensors: embedding (EmbeddingTable), lm_head (ProjectionWeight), blocks
+    layers::Vector{L}        # per draft block: NamedTuple of norms, projections and conv bases
+    fc::FC                   # ProjectionWeight (dim, n_target*dim)
+    enc_norm::EN             # FrozenParameter (dim): enc.output_norm, applied to fc's output
+    output_norm::ON          # FrozenParameter (dim): applied to the block before the lm_head
+    sel_hidden::SH           # ProjectionWeight (rank, dim): selector gate
+    sel_pred::SP             # EmbeddingTable (vocab_d, rank): predecessor rows
+    sel_succ::SS             # EmbeddingTable (vocab_d, rank): successor rows
     kc::Vector{Array{Float32, 3}}   # per layer (d_head, n_kv, ctx): a cached head vector is contiguous
     vc::Vector{Array{Float32, 3}}
     ctx::Int
@@ -39,8 +39,8 @@ mutable struct DFlashDraft
     n_heads::Int
     n_kv_heads::Int
     d_head::Int
-    cpu::Any
-    zeros_like::Any
+    cpu::C
+    zeros_like::Z
     target_layers::Vector{Int}  # target block counts whose residual rows feed `fc`, in order
 end
 
@@ -129,7 +129,7 @@ function DFlashDraft(
     vc = [zeros(Float32, d_head, n_kv_heads, ctx) for _ in layers]
     return DFlashDraft(
         target,
-        collect(Any, layers),
+        collect(layers),
         fc,
         enc_norm,
         output_norm,

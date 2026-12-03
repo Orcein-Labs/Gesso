@@ -95,9 +95,8 @@ Base.getindex(x::RegimeFaultMatrix, i::Int, j::Int) =
         shape=bt.wdown.shape,
         storage=RegimeFaultMatrix(bt.wdown.storage, trigger),
     )
-    blocks=collect(ts.blocks)
-    blocks[1]=merge(bt, (; wdown=weight))
-    broken=make(; tensors=merge(ts, (; blocks=Tuple(blocks))))
+    blocks=Tuple(i == 1 ? merge(bt, (; wdown=weight)) : ts.blocks[i] for i in eachindex(ts.blocks))
+    broken=make(; tensors=merge(ts, (; blocks=blocks)))
     err=try
         Gesso.generate(broken, prompt; max_new_tokens=2)
         nothing

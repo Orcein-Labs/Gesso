@@ -83,8 +83,8 @@ _unmaterialized(op::Symbol, what::Symbol) = error(
 
 # embedding lookup over storage. `enumerate` order is unchanged.
 function _cpu_embedding_lookup_storage!(dsts::AbstractArray, tabs::AbstractArray, tokens)
-    for (t, tok) in enumerate(tokens)
-        dsts[t, :] .= tabs[tok+1, :]   # tokens are 0-based fixture ids
+    @inbounds for (t, tok) in enumerate(tokens)
+        @views dsts[t, :] .= tabs[tok+1, :]   # tokens are 0-based fixture ids
     end
     return dsts
 end

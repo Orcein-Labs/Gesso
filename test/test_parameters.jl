@@ -86,3 +86,28 @@ end
     @test I.param_family_for(I.ROLE_FINAL_NORM) === :frozen
     @test I.param_family_for(I.ROLE_EXPERT_UP) === :expert
 end
+
+@testset "Packet P-1: SemanticTensor re-wrapping via typeof(t)(; shape, storage)" begin
+    families = [
+        Gesso.ProjectionWeight,
+        Gesso.KVCache,
+        Gesso.EmbeddingTable,
+        Gesso.ExpertWeight,
+        Gesso.FrozenParameter,
+        Gesso.QuantizedParameter,
+        Gesso.Activation,
+        Gesso.TemporaryWorkspace,
+        Gesso.RoutingState,
+        Gesso.DecodeState,
+        Gesso.AdapterDelta,
+    ]
+    for F in families
+        host = F(; shape=(2, 3), storage=zeros(Float64, 2, 3))
+        @test host isa F{Matrix{Float64}}
+        rewrapped = typeof(host)(; shape=host.shape, storage=ones(Float32, 2, 3))
+        @test rewrapped isa F{Matrix{Float32}}
+        @test rewrapped.shape == (2, 3)
+        @test rewrapped.storage == ones(Float32, 2, 3)
+        @test Gesso.frozen(host) == Gesso.frozen(rewrapped)
+    end
+end

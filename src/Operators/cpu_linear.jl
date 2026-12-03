@@ -45,21 +45,31 @@ function _cpu_softplus(x::T) where {T <: AbstractFloat}
     return x > T(20) ? x : log1p(exp(x))
 end
 
-function _cpu_l2norm!(x::AbstractArray, dim::Int, eps::Float64=1e-6)
-    # Normalize along `dim` (1-based). Matches HF `l2norm` / FLA rsqrt form.
+function _cpu_l2norm!(x::AbstractArray{T, N}, dim::Int, eps::Float64=1e-6) where {T, N}
+    # Normalize along `dim` (1-based) using linear stride math (zero allocation for runtime `dim`).
+    1 <= dim <= N || throw(BoundsError(size(x), dim))
     n = size(x, dim)
-    lead = ntuple(i -> i == dim ? 1 : size(x, i), ndims(x))
-    for I in CartesianIndices(lead)
-        acc = 0.0
-        for k in 1:n
-            idx = ntuple(d -> d == dim ? k : I[d], ndims(x))
-            acc += abs2(x[idx...])
-        end
-        s = sqrt(acc + eps)
-        inv = 1.0 / s
-        for k in 1:n
-            idx = ntuple(d -> d == dim ? k : I[d], ndims(x))
-            x[idx...] *= inv
+    inner = 1
+    for j in 1:(dim - 1)
+        inner *= size(x, j)
+    end
+    outer = 1
+    for j in (dim + 1):N
+        outer *= size(x, j)
+    end
+    stride_outer = inner * n
+    @inbounds for o in 0:(outer - 1)
+        base_o = o * stride_outer
+        for i in 1:inner
+            base = base_o + i
+            acc = 0.0
+            for k in 0:(n - 1)
+                acc += abs2(x[base + k * inner])
+            end
+            inv = 1.0 / sqrt(acc + eps)
+            for k in 0:(n - 1)
+                x[base + k * inner] *= inv
+            end
         end
     end
     return x

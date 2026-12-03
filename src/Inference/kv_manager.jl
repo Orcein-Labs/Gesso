@@ -65,33 +65,33 @@
 # Exceeding `context_length` on a cache throws typed ERR_RESOURCE_LIMIT: no
 # silent drop, no wraparound (§LXX).
 
-mutable struct KVPage
+mutable struct KVPage{S}
     layer::Int
     kind::Symbol
     start_pos::Int
     filled::Int
-    storage::Any                       # (page_size, n_kv_heads, d_head)
+    storage::S                         # (page_size, n_kv_heads, d_head)
     shared::Bool                       # §LXXX: aliased by another manager
 end
 
 # 5-arg form keeps every pre-Phase-7 construction site shared=false.
-KVPage(layer, kind, start_pos, filled, storage) =
-    KVPage(layer, kind, start_pos, filled, storage, false)
+KVPage(layer::Int, kind::Symbol, start_pos::Int, filled::Int, storage::S) where {S} =
+    KVPage{S}(layer, kind, start_pos, filled, storage, false)
 
-mutable struct PagedKVManager
+mutable struct PagedKVManager{S, P}
     n_layers::Int
     n_kv_heads::Int
     d_head::Int
     page_size::Int
     context_length::Int
-    k_pages::Vector{Vector{KVPage}}    # [layer] => ordered pages
-    v_pages::Vector{Vector{KVPage}}
-    prototype::Any                     # allocation source (similar), §LXXVII
-    page_bytes::Int                    # bytes of ONE page buffer (10D item C:
+    k_pages::Vector{Vector{KVPage{S}}}    # [layer] => ordered pages
+    v_pages::Vector{Vector{KVPage{S}}}
+    prototype::P                          # allocation source (similar), §LXXVII
+    page_bytes::Int                       # bytes of ONE page buffer (10D item C:
     # runtime METADATA, §XIII — the manager
     # already knows its page geometry, so
     # byte accounting is Int math, not
-    # `sizeof` over `storage::Any`)
+    # `sizeof` over `storage`)
 end
 
 _kind_str(kind::Symbol) = kind === :k ? "K" : kind === :v ? "V" : string(kind)
@@ -117,7 +117,7 @@ function _pages(mgr::PagedKVManager, layer::Int, kind::Symbol)
 end
 
 # the one source of truth for a cache's filled length: its pages
-_pages_filled(pages::Vector{KVPage}) =
+_pages_filled(pages::Vector{<:KVPage}) =
     isempty(pages) ? 0 : pages[end].start_pos + pages[end].filled
 
 """
@@ -167,14 +167,15 @@ function PagedKVManager(
             context_length=context_length,
         ),
     )
-    return PagedKVManager(
+    S = typeof(similar(prototype, 0, 0, 0))
+    return PagedKVManager{S, typeof(prototype)}(
         n_layers,
         n_kv_heads,
         d_head,
         page_size,
         context_length,
-        [KVPage[] for _ in 1:n_layers],
-        [KVPage[] for _ in 1:n_layers],
+        [KVPage{S}[] for _ in 1:n_layers],
+        [KVPage{S}[] for _ in 1:n_layers],
         prototype,
         page_size * n_kv_heads * d_head * sizeof(eltype(prototype)),
     )

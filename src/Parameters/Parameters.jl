@@ -44,11 +44,13 @@ abstract type SemanticTensor end
 A projection weight (attention/FFN linear maps). Frozen: it does not change
 during inference.
 """
-struct ProjectionWeight <: SemanticTensor
+struct ProjectionWeight{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    ProjectionWeight(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    ProjectionWeight{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+ProjectionWeight(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    ProjectionWeight{S}(shape, storage)
 
 """
     KVCache(; shape, storage)
@@ -57,33 +59,39 @@ The KV cache of a session/layer. NOT frozen: decode appends. Its growth and
 representation are runtime/lowering concerns (§XXXI; KV memory program) —
 this type is only the semantic identity.
 """
-struct KVCache <: SemanticTensor
+struct KVCache{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    KVCache(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    KVCache{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+KVCache(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    KVCache{S}(shape, storage)
 
 """
     EmbeddingTable(; shape, storage)
 
 The token-embedding table `(vocab, dim)`. Frozen.
 """
-struct EmbeddingTable <: SemanticTensor
+struct EmbeddingTable{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    EmbeddingTable(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    EmbeddingTable{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+EmbeddingTable(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    EmbeddingTable{S}(shape, storage)
 
 """
     ExpertWeight(; shape, storage)
 
 A MoE expert's weights. Frozen (which experts RUN is RoutingState's business).
 """
-struct ExpertWeight <: SemanticTensor
+struct ExpertWeight{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    ExpertWeight(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    ExpertWeight{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+ExpertWeight(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    ExpertWeight{S}(shape, storage)
 
 """
     FrozenParameter(; shape, storage)
@@ -91,11 +99,13 @@ end
 A parameter that is frozen by explicit declaration (role-level frozenness,
 e.g. a frozen base model under adapters).
 """
-struct FrozenParameter <: SemanticTensor
+struct FrozenParameter{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    FrozenParameter(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    FrozenParameter{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+FrozenParameter(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    FrozenParameter{S}(shape, storage)
 
 """
     QuantizedParameter(; shape, storage)
@@ -104,22 +114,26 @@ A parameter whose representation is quantized. Its EXISTENCE as a family is
 all Phase 1 provides: no quantization lattice, no representation stack
 (Representation, Phase 10). Frozenness is orthogonal and not implied.
 """
-struct QuantizedParameter <: SemanticTensor
+struct QuantizedParameter{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    QuantizedParameter(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    QuantizedParameter{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+QuantizedParameter(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    QuantizedParameter{S}(shape, storage)
 
 """
     Activation(; shape, storage)
 
 A live intermediate value flowing between operators. Never frozen.
 """
-struct Activation <: SemanticTensor
+struct Activation{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    Activation(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    Activation{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+Activation(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    Activation{S}(shape, storage)
 
 """
     TemporaryWorkspace(; shape, storage)
@@ -127,22 +141,26 @@ end
 Scratch space an operator borrows. Ownership is scoped; content is meaningless
 across uses.
 """
-struct TemporaryWorkspace <: SemanticTensor
+struct TemporaryWorkspace{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    TemporaryWorkspace(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    TemporaryWorkspace{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+TemporaryWorkspace(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    TemporaryWorkspace{S}(shape, storage)
 
 """
     RoutingState(; shape, storage)
 
 MoE routing state — which experts a token consults. Runtime-volatile.
 """
-struct RoutingState <: SemanticTensor
+struct RoutingState{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    RoutingState(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    RoutingState{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+RoutingState(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    RoutingState{S}(shape, storage)
 
 """
     DecodeState(; shape, storage)
@@ -150,11 +168,13 @@ end
 Per-request decode state (sampled token, position, session bookkeeping).
 Runtime-volatile by definition.
 """
-struct DecodeState <: SemanticTensor
+struct DecodeState{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    DecodeState(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    DecodeState{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+DecodeState(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    DecodeState{S}(shape, storage)
 
 """
     AdapterDelta(; shape, storage)
@@ -162,11 +182,13 @@ end
 A fine-tune delta applied over a frozen base (LoRA-class). The delta itself
 is fixed at inference time — frozen as a weight-like family.
 """
-struct AdapterDelta <: SemanticTensor
+struct AdapterDelta{S} <: SemanticTensor
     shape::Tuple{Vararg{Int}}
-    storage::Any
-    AdapterDelta(shape::Tuple{Vararg{Int}}, storage=nothing) = new(shape, storage)
+    storage::S
+    AdapterDelta{S}(shape::Tuple{Vararg{Int}}, storage::S) where {S} = new{S}(shape, storage)
 end
+AdapterDelta(shape::Tuple{Vararg{Int}}, storage::S=nothing) where {S} =
+    AdapterDelta{S}(shape, storage)
 
 # Keyword construction (the documented interface): ProjectionWeight(shape=(2,3))
 for F in (
@@ -183,6 +205,9 @@ for F in (
     :AdapterDelta,
 )
     @eval $F(; shape, storage=nothing) = $F(shape, storage)
+    # Re-wrapping under a new storage type (e.g. `typeof(t)(; shape=t.shape, storage=dev_arr)`
+    # in GPU extensions) preserves the semantic family while specializing on the new storage.
+    @eval (::Type{$F{OldS}})(; shape, storage=nothing) where {OldS} = $F(shape, storage)
 end
 
 # --- The frozen trait (§CIX: the only trait Phase 1 adds) -------------------

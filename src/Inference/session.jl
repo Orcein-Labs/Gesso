@@ -48,14 +48,22 @@ using LinearAlgebra: mul!                     # device GEMM fast paths (Phase 10
 # compile; benchmarks warm up first). kv_bytes is DERIVED from the page table
 # (see kv_manager.jl) — a test reconstructs it from sizeof of the pages.
 
-mutable struct Session
-    model::Any
-    tensors::Any
-    backend::AbstractGessoBackend
+mutable struct Session{
+    M,
+    T,
+    B <: AbstractGessoBackend,
+    Tok,
+    KVM <: PagedKVManager,
+    H,
+    WS,
+}
+    model::M
+    tensors::T
+    backend::B
     page_size::Int
     context_length::Int
     eos_token_id::Int
-    tokenizer::Any
+    tokenizer::Tok
     eps::Float64
     theta::Float64
     # BREADTH-1: the positional policy travels WITH the model, so the engine
@@ -65,14 +73,13 @@ mutable struct Session
     inv_freq::Union{Nothing, Vector{Float64}}
     interleaved::Bool
     sink::ReceiptSink
-    mgr::PagedKVManager
-    h::Any                                  # (context_length, dim) hidden rows
-    # Phase 10E item A: the Session-owned decode workspace. ::Any like `h`,
-    # because P-1 stays packeted — parameterizing Session to make `decode!`
-    # infer is explicitly NOT done here. Built ONCE with the Session, KEPT by
+    mgr::KVM
+    h::H                               # (context_length, dim) hidden rows
+    # Packet P-1: concrete parameterized DecodeWorkspace so `decode!` infers
+    # concretely without `::Any` boxing. Built ONCE with the Session, KEPT by
     # `_session_reset!` (so `generate` does not reallocate), and NEW per fork
     # child because the child is built through this constructor.
-    ws::Any
+    ws::WS
     seqlen::Int                        # consumed tokens == kv_len (lockstep)
     ready::Bool                        # prefill! has run
     n_heads::Int
@@ -322,33 +329,33 @@ _session_zeros_like(tensors, dims::Tuple{Vararg{Int}}) = fill!(
 # Every buffer is sized to `context_length` once, at construction. Per-token
 # work then touches only the 1:K prefix — the length-K views in
 # `_session_consume!` — and never runs an O(context_length) `fill!` of a tail.
-struct DecodeWorkspace
-    hp::Any
-    normed::Any
-    q::Any
-    k::Any
-    v::Any
-    qh::Any
-    kh::Any
-    vh::Any
-    attn::Any
-    merged::Any
-    sub::Any
-    normed2::Any
-    gate::Any
-    up::Any
-    act::Any
-    down::Any
-    scores::Any
-    scores_out::Any
-    k_gather::Any
-    v_gather::Any
-    k_rep::Any
-    v_rep::Any
-    logits::Any
-    finaln::Any
-    tok_buf::Any
-    pos_buf::Any
+struct DecodeWorkspace{A2, A3, W2, W3, KR}
+    hp::A2
+    normed::A2
+    q::A2
+    k::A2
+    v::A2
+    qh::A3
+    kh::A3
+    vh::A3
+    attn::A3
+    merged::A2
+    sub::A2
+    normed2::A2
+    gate::A2
+    up::A2
+    act::A2
+    down::A2
+    scores::W2
+    scores_out::W2
+    k_gather::W3
+    v_gather::W3
+    k_rep::KR
+    v_rep::KR
+    logits::A2
+    finaln::A2
+    tok_buf::Vector{Int}
+    pos_buf::Vector{Int}
 end
 
 # `group == 1` (MHA) never writes k_rep/v_rep — the engine reads the gathered
@@ -619,13 +626,13 @@ end
 # law) — a telemetry failure cannot change ids or suppress the throw.
 _engine_boundary!(::AbstractGessoBackend) = nothing
 
-function _audited_owned(f, s::Session, task::Symbol; max_new_tokens=nothing)
+function _audited_owned(f::F, s::Session, task::Symbol; max_new_tokens=nothing) where {F}
     t0 = time_ns()
     span = _EngineSpan()
-    result = nothing
-    try
-        result = f(span)
+    result = try
+        res = f(span)
         _engine_boundary!(s.backend)
+        res
     catch err
         # failure receipt carries the CONSTRUCTED error; the throw still
         # propagates (§LXXIX item A)
@@ -652,7 +659,7 @@ function _ownership_error(s, task, message)
     )
     return err
 end
-function _audited(f, s::Session, task::Symbol; max_new_tokens=nothing)
+function _audited(f::F, s::Session, task::Symbol; max_new_tokens=nothing) where {F}
     trylock(s.run_lock) ||
         throw(_ownership_error(s, task, "Session is owned by another task"))
     try
