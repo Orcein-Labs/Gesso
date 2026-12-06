@@ -35,6 +35,11 @@ mutable struct MTPDraft
     n_heads::Int
     n_kv_heads::Int
     cpu::Any
+    shortlist::Union{Nothing, ShortlistHead}
+    tok1::Vector{Int}
+    h_one::Matrix{Float32}
+    pick_ids::Vector{Int}
+    pick_vals::Vector{Float32}
 end
 
 """
@@ -52,6 +57,9 @@ function MTPDraft(
     ctx::Int,
     eps::Real=1e-6,
     cpu=CPUBackend(),
+    shortlist::Union{Nothing, ShortlistHead}=nothing,
+    shortlist_k::Int=0,
+    shortlist_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing,
 )
     length(tensors.blocks) == 1 ||
         error("MTPDraft: the head is one block, got $(length(tensors.blocks))")
@@ -85,6 +93,13 @@ function MTPDraft(
         ctx,
         row=_decode_row_type(nothing, tensors),
     )
+    sh = _resolve_shortlist(
+        tensors.lm_head;
+        shortlist,
+        shortlist_k,
+        shortlist_ids,
+        max_rows=1,
+    )
     return MTPDraft(
         model,
         tensors,
@@ -107,21 +122,35 @@ function MTPDraft(
         n_heads,
         n_kv_heads,
         cpu,
+        sh,
+        Int[0],
+        zeros(Float32, 1, dim),
+        Vector{Int}(undef, 32),
+        Vector{Float32}(undef, 32),
     )
 end
 
 """
-    load_mtp_draft(path; ctx, target=nothing, T=Float32) -> MTPDraft
+    load_mtp_draft(path; ctx, target=nothing, T=Float32, shortlist=nothing, shortlist_k=0, shortlist_ids=nothing) -> MTPDraft
 
-Loads the nextn block of a qwen35 GGUF as a draft head. The file may be a full
-model or a head-only extract; either way its last block holds the nextn
-tensors. With `target` (a `load_gguf` tensors tuple) the head uses the
+Loads the nextn block of a qwen35 or qwen35moe GGUF as a draft head. The file
+may be a full model or a head-only extract; either way its last block holds the
+nextn tensors. With `target` (a `load_gguf` tensors tuple) the head uses the
 target's embedding and lm_head instead of the file's.
 """
-function load_mtp_draft(path::AbstractString; ctx::Int, target=nothing, T::Type=Float32)
+function load_mtp_draft(
+    path::AbstractString;
+    ctx::Int,
+    target=nothing,
+    T::Type=Float32,
+    shortlist::Union{Nothing, ShortlistHead}=nothing,
+    shortlist_k::Int=0,
+    shortlist_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing,
+)
     hdr = gguf_header(path)
     arch = String(get(hdr.kv, "general.architecture", ""))
-    arch == "qwen35" || error("load_mtp_draft: arch $(repr(arch)) is not qwen35")
+    arch in ("qwen35", "qwen35moe") ||
+        error("load_mtp_draft: arch $(repr(arch)) is not qwen35 or qwen35moe")
     nextn = Int(get(hdr.kv, "$arch.nextn_predict_layers", 0))
     nextn == 1 || error("load_mtp_draft: nextn_predict_layers = $nextn, expected 1")
     src_blk = Int(hdr.kv["$arch.block_count"]) - 1
@@ -179,6 +208,9 @@ function load_mtp_draft(path::AbstractString; ctx::Int, target=nothing, T::Type=
         norm("hnorm.weight");
         ctx,
         eps=spec.rms_norm_eps,
+        shortlist,
+        shortlist_k,
+        shortlist_ids,
     )
 end
 
@@ -202,7 +234,13 @@ end
 
 # Runs head rows base .. base+T-1 for tokens `toks` and the (T, dim) target or
 # chained rows `H`. Returns (h_nextn rows, logits of the last row).
-function _mtp_window!(m::MTPDraft, toks::AbstractVector{Int}, H::AbstractMatrix, base::Int)
+function _mtp_window!(
+    m::MTPDraft,
+    toks::AbstractVector{Int},
+    H::AbstractMatrix,
+    base::Int;
+    force_full::Bool=false,
+)
     (; model, tensors, cpu, zeros_like) = m
     wl = DecodeWorkload()
     T = length(toks)
@@ -222,26 +260,38 @@ function _mtp_window!(m::MTPDraft, toks::AbstractVector{Int}, H::AbstractMatrix,
         m.d_head,
         hidden,
     )
-    E = zeros_like((T, dim))
+    cache = _window_cache(m.scratch, T)
+    bkey = (T, dim, m.shortlist !== nothing)
+    mbufs = _window_reuse!(cache, :mtp_bufs, bkey) do
+        (
+            E=zeros_like((T, dim)),
+            X=zeros_like((T, 2dim)),
+            hwin=zeros_like((T, dim)),
+            last=zeros_like((1, dim)),
+            logits=zeros_like((1, vocab)),
+        )
+    end
+    E, X, hwin, last_row, logits_full = mbufs.E, mbufs.X, mbufs.hwin, mbufs.last, mbufs.logits
     embedding_lookup!(
         cpu,
         Activation(; shape=(T, dim), storage=E),
         tensors.embedding,
-        collect(toks),
+        toks,
         wl,
     )
-    X = zeros_like((T, 2dim))
     for t in 1:T
         _win_load!(bufs.hp.storage, E, t)
         rmsnorm!(cpu, bufs.normed, bufs.hp, m.enorm, wl; eps=m.eps)
-        @views X[t, 1:dim] .= bufs.normed.storage[1, :]
+        @views X[t, 1:dim] .= vec(bufs.normed.storage)
         _win_load!(bufs.hp.storage, H, t)
         rmsnorm!(cpu, bufs.normed, bufs.hp, m.hnorm, wl; eps=m.eps)
-        @views X[t, (dim+1):(2dim)] .= bufs.normed.storage[1, :]
+        @views X[t, (dim+1):(2dim)] .= vec(bufs.normed.storage)
     end
-    hwin = zeros_like((T, dim))
     _window_matmul!(cpu, hwin, X, m.eh_proj, wl, zeros_like)
-    W = _window_buffers(zeros_like, T, dim, kdim, qdim, 0, 0, hidden, vocab, false)
+    wkey = (T, dim, kdim, qdim, hidden, vocab)
+    W = _window_reuse!(cache, :mtp_W, wkey) do
+        _window_buffers(zeros_like, T, dim, kdim, qdim, 0, 0, hidden, vocab, false)
+    end
     bt = tensors.blocks[1]
     subT = _window_attn_block!(
         bt,
@@ -272,23 +322,33 @@ function _mtp_window!(m::MTPDraft, toks::AbstractVector{Int}, H::AbstractMatrix,
         rmsnorm!(cpu, bufs.normed2, bufs.hp, tensors.final_rms, wl; eps=m.eps)
         _win_store!(W.hn, t, bufs.normed2.storage)
     end
-    last = W.hn[T:T, :]
-    logits = zeros_like((1, vocab))
-    _window_matmul!(cpu, logits, last, tensors.lm_head, wl, zeros_like)
-    return W.hn, logits
+    _win_load!(last_row, W.hn, T)
+    if !force_full && m.shortlist !== nothing
+        logits_short = _shortlist_logits!(m.shortlist, last_row)
+        return W.hn, logits_short
+    end
+    _window_matmul!(cpu, logits_full, last_row, tensors.lm_head, wl, zeros_like)
+    return W.hn, logits_full
 end
 
 # Greedy id (0-based) and its probability under a softmax over the top `k`
 # logits, which is what llama.cpp's top-k 10 draft sampler reports.
 function _mtp_pick(logits::AbstractVector; k::Int=10)
-    row = Array(logits)
-    top = partialsortperm(row, 1:min(k, length(row)); rev=true)
-    hi = Float64(row[top[1]])
-    total = 0.0
-    for i in top
-        total += exp(Float64(row[i]) - hi)
+    n = min(k, length(logits))
+    top_ids = Vector{Int}(undef, n)
+    top_vals = Vector{Float64}(undef, n)
+    return _topk_pick_greedy_prob!(top_ids, top_vals, logits, nothing; k=n)
+end
+
+function _mtp_pick!(m::MTPDraft, logits::AbstractMatrix; k::Int=10)
+    row = view(logits, 1, :)
+    vocab_ids = m.shortlist === nothing ? nothing : m.shortlist.ids
+    n = min(k, length(row))
+    if n > length(m.pick_ids)
+        resize!(m.pick_ids, n)
+        resize!(m.pick_vals, n)
     end
-    return top[1] - 1, 1 / total
+    return _topk_pick_greedy_prob!(m.pick_ids, m.pick_vals, row, vocab_ids; k=n)
 end
 
 """
@@ -309,20 +369,34 @@ function mtp_draft!(m::MTPDraft, ids::AbstractVector{Int}, k::Int; p_min::Real=0
     k <= 0 && return out
     # row L always reruns: its h_nextn and logits start the chain
     r0 = min(m.done + 1, L)
-    H = zeros(Float32, L - r0 + 1, size(m.hn, 2))
-    for r in r0:L
-        r >= 2 && (H[r-r0+1, :] .= @view m.hn[r-1, :])
+    dim = size(m.hn, 2)
+    T_catch = L - r0 + 1
+    H = if T_catch == 1
+        fill!(m.h_one, 0.0f0)
+        r0 >= 2 && copyto!(view(m.h_one, 1, :), view(m.hn, r0 - 1, :))
+        m.h_one
+    else
+        Hbuf = zeros(Float32, T_catch, dim)
+        for r in r0:L
+            r >= 2 && (Hbuf[r-r0+1, :] .= @view m.hn[r-1, :])
+        end
+        Hbuf
     end
     hrows, logits = _mtp_window!(m, view(ids, r0:L), H, r0)
     m.done = L
-    hprev = hrows[end:end, :]
+    @inbounds for d in 1:dim
+        m.h_one[1, d] = Float32(hrows[end, d])
+    end
     for i in 1:k
-        id, p = _mtp_pick(vec(logits))
+        id, p = _mtp_pick!(m, logits)
         p_min > 0 && p < p_min && break
         push!(out, id)
         i == k && break
-        hrows, logits = _mtp_window!(m, [id], Float32.(hprev), L + i)
-        hprev = hrows[end:end, :]
+        m.tok1[1] = id
+        hrows, logits = _mtp_window!(m, m.tok1, m.h_one, L + i)
+        @inbounds for d in 1:dim
+            m.h_one[1, d] = Float32(hrows[end, d])
+        end
     end
     return out
 end

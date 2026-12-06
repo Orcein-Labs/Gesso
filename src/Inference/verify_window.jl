@@ -165,6 +165,12 @@ function _window_matmul!(cpu, dst::AbstractMatrix, x::AbstractMatrix, w, wl, zer
         _quant_matmul!(dst, x, q)
         return dst
     end
+    if size(x, 1) == 1
+        xa = Activation(; shape=size(x), storage=x)
+        ya = Activation(; shape=size(dst), storage=dst)
+        matmul!(cpu, ya, xa, w, wl)
+        return dst
+    end
     xr = zeros_like((1, size(x, 2)))
     yr = zeros_like((1, size(dst, 2)))
     xa = Activation(; shape=(1, size(x, 2)), storage=xr)

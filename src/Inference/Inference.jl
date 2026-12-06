@@ -3457,6 +3457,7 @@ include("cpu_decode.jl")           # CPU seq = 1 GDN decode: preallocated F32 mi
 include("cpu_attn_decode.jl")      # Float32 decode attention: SIMD tiles, kv-head groups
 include("sampling.jl")             # opt-in temperature/top-p sampler for reference_generate
 include("verify_window.jl")        # speculative verify window: layer-major rows, fused GDN, commit
+include("shortlist_head.jl")       # zero-alloc Int8 shortlist lm_head for drafters
 include("mtp_draft.jl")           # MTP (nextn) draft head over the target's hidden rows
 include("dflash_draft.jl")        # DFlash2 block drafter over the target's tapped residual rows
 include("tokenizer_protocol.jl")   # Pass C: the tokenizer PROTOCOL

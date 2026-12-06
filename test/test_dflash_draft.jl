@@ -299,3 +299,91 @@ Gesso.Speculation.observe!(src::_DFTSource, d::Gesso.Speculation.Draft, a::Integ
         end
     end
 end
+
+@testset "DFlash ShortlistHead: zero-alloc Int8 readout, 0 greedy parity diff, quant rows" begin
+    ts = _vw_hybrid_f32()
+    dim = ts.model.embedding.dim
+    vocab = size(ts.embedding.storage, 1)
+    prompt = [1, 3, 4, 5]
+    plain = reference_generate(ts.model, ts, prompt; max_new_tokens=12, eos_ids=())
+
+    # Full-vocab Int8 shortlist closely matches full lm_head logits and preserves 100% greedy parity
+    sh = Gesso.Inference.build_shortlist_head(ts.lm_head; v_short=vocab, max_rows=4)
+    @test size(sh.w_i8) == (dim, vocab)
+    @test length(sh.ids) == vocab
+    x = Float32.(0.25 .* sin.(collect(1:(3 * dim))))
+    X = reshape(x, 3, dim)
+    ref_lg = Float32.(X) * Float32.(ts.lm_head.storage')
+    # Warmup then assert 0 heap allocations in _shortlist_logits!
+    _ = Gesso.Inference._shortlist_logits!(sh, X)
+    alloc_sl = @allocated Gesso.Inference._shortlist_logits!(sh, X)
+    @test alloc_sl == 0
+    sl_lg = Gesso.Inference._shortlist_logits!(sh, X)
+    @test maximum(abs, sl_lg .- ref_lg) < 0.05f0
+
+    # Subset shortlist_ids + reduced allocations in dflash_draft! + 0 greedy diffs on target
+    sub_ids = collect(0:2:(vocab - 1))
+    m_base = _dft_toy(; ctx=64, target=ts, n_in=2dim)
+    m_sl = Gesso.Inference.DFlashDraft(
+        ts,
+        m_base.layers,
+        m_base.fc,
+        m_base.enc_norm,
+        m_base.output_norm,
+        m_base.sel_hidden,
+        m_base.sel_pred,
+        m_base.sel_succ;
+        ctx=64,
+        block_size=4,
+        mask_token=vocab - 1,
+        conv_kernel=2,
+        conv_group=2,
+        top_k=4,
+        rank=3,
+        window=6,
+        theta=1e4,
+        n_heads=2,
+        n_kv_heads=1,
+        d_head=4,
+        shortlist_ids=sub_ids,
+    )
+    @test m_sl.shortlist !== nothing && length(m_sl.shortlist.ids) == length(sub_ids)
+    Gesso.Inference.dflash_rows!(m_sl, 1, hcat(_dft_x(5), _dft_x(5)))
+    ids_warm = [3, 5, 8, 2, 11, 7]
+    d_sl1 = Gesso.Inference.dflash_draft!(m_sl, ids_warm, 3)
+    @test all(t -> t in sub_ids, d_sl1)
+    alloc_draft = @allocated Gesso.Inference.dflash_draft!(m_sl, ids_warm, 3)
+    @test alloc_draft <= 4096
+
+    Gesso.Inference.reset!(m_sl)
+    src = _DFTSource(m_sl, 3, Tuple{Int, Int}[])
+    st = GenerateState(64)
+    try
+        ids = reference_generate(
+            ts.model,
+            ts,
+            prompt;
+            max_new_tokens=12,
+            eos_ids=(),
+            state=st,
+            draft=src,
+            max_draft=3,
+            taps=[0, 1],
+            on_taps=(p, Xmat) -> Gesso.Inference.dflash_rows!(src.m, p, Xmat),
+        )
+        @test ids == plain
+    finally
+        close(st)
+    end
+
+    # QuantMatrix (BF16) extraction into ShortlistHead
+    bf16_vals = Float32[0.5 * cos(0.3i + 0.7j) for r in 1:6, c in 1:8 for (i, j) in ((r, c),)]
+    bf16_mat = reshape(bf16_vals, 6, 8)
+    u16 = UInt16[(reinterpret(UInt32, v) >> 16) % UInt16 for v in vec(permutedims(bf16_mat))]
+    qm = Gesso.Inference.QuantMatrix(Vector{UInt8}(reinterpret(UInt8, u16)), 0, Gesso.Inference.GGML_TYPE_BF16, 8, 6, 16, 1)
+    sh_q = Gesso.Inference.build_shortlist_head(qm; ids=[0, 3, 5], max_rows=2)
+    Xq = ones(Float32, 1, 8)
+    lg_q = Gesso.Inference._shortlist_logits!(sh_q, Xq)
+    expected_q = Float32[sum(Float32(reinterpret(Float32, UInt32((reinterpret(UInt32, bf16_mat[r, c]) >> 16)) << 16)) for c in 1:8) for r in (1, 4, 6)]
+    @test isapprox(vec(lg_q), expected_q; atol=0.15f0)
+end

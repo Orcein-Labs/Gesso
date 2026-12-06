@@ -14,6 +14,103 @@
 # never hold block rows. The target's lm_head reads block rows 2..B, and a top-k
 # selector walks a predecessor/successor chain over those candidates.
 
+mutable struct _DFlashScratch
+    toks::Vector{Int}
+    inpL::Matrix{Float32}
+    nn::Matrix{Float32}
+    ad::Matrix{Float32}
+    conv_out::Matrix{Float32}
+    q::Matrix{Float32}
+    kb::Matrix{Float32}
+    vb::Matrix{Float32}
+    qt::Array{Float32, 3}
+    kt::Array{Float32, 3}
+    vt::Array{Float32, 3}
+    outt::Array{Float32, 3}
+    att::Matrix{Float32}
+    o::Matrix{Float32}
+    ffn_inp::Matrix{Float32}
+    gt::Matrix{Float32}
+    up::Matrix{Float32}
+    act::Matrix{Float32}
+    y::Matrix{Float32}
+    t_norm::Matrix{Float32}
+    attn_sc::Matrix{Float64}
+    x_row::Matrix{Float32}
+    y_row::Matrix{Float32}
+    gate_mat::Matrix{Float32}
+    cands::Vector{Vector{Int}}
+    unary::Vector{Vector{Float32}}
+    cflat::Vector{Int}
+    anchor_tok::Vector{Int}
+    succ_flat::Matrix{Float32}
+    pred_flat::Matrix{Float32}
+    anchor_row::Matrix{Float32}
+    scores::Vector{Matrix{Float32}}
+    out_ids::Vector{Int}
+    logits_full::Union{Nothing, Matrix{Float32}}
+end
+
+function _dflash_scratch(
+    B_max::Int,
+    dim::Int,
+    qdim::Int,
+    kdim::Int,
+    conv_dyn_dim::Int,
+    ffn_max::Int,
+    rank::Int,
+    top_k::Int,
+    n_heads::Int,
+    n_kv_heads::Int,
+    d_head::Int,
+    vocab::Int,
+)
+    n_draft_max = B_max - 1
+    k_cap = min(top_k, vocab)
+    row_max = max(dim, qdim, kdim, conv_dyn_dim, ffn_max, rank)
+    cands = [Vector{Int}(undef, k_cap) for _ in 1:n_draft_max]
+    unary = [Vector{Float32}(undef, k_cap) for _ in 1:n_draft_max]
+    scores = [
+        i == 1 ? zeros(Float32, k_cap, 1) : zeros(Float32, k_cap, k_cap) for i in 1:n_draft_max
+    ]
+    return _DFlashScratch(
+        Vector{Int}(undef, B_max),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, conv_dyn_dim),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, qdim),
+        zeros(Float32, B_max, kdim),
+        zeros(Float32, B_max, kdim),
+        zeros(Float32, d_head, n_heads, B_max),
+        zeros(Float32, d_head, n_kv_heads, B_max),
+        zeros(Float32, d_head, n_kv_heads, B_max),
+        zeros(Float32, d_head, n_heads, B_max),
+        zeros(Float32, B_max, qdim),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, ffn_max),
+        zeros(Float32, B_max, ffn_max),
+        zeros(Float32, B_max, ffn_max),
+        zeros(Float32, B_max, dim),
+        zeros(Float32, B_max, dim),
+        zeros(Float64, 0, n_heads * B_max),
+        zeros(Float32, 1, row_max),
+        zeros(Float32, 1, row_max),
+        zeros(Float32, n_draft_max, rank),
+        cands,
+        unary,
+        Vector{Int}(undef, n_draft_max * k_cap),
+        Int[0],
+        zeros(Float32, n_draft_max * k_cap, rank),
+        zeros(Float32, n_draft_max * k_cap, rank),
+        zeros(Float32, 1, rank),
+        scores,
+        Vector{Int}(undef, n_draft_max),
+        nothing,
+    )
+end
+
 mutable struct DFlashDraft{Tgt, L, FC, EN, ON, SH, SP, SS, C, Z}
     target::Tgt              # target tensors: embedding (EmbeddingTable), lm_head (ProjectionWeight), blocks
     layers::Vector{L}        # per draft block: NamedTuple of norms, projections and conv bases
@@ -42,6 +139,8 @@ mutable struct DFlashDraft{Tgt, L, FC, EN, ON, SH, SP, SS, C, Z}
     cpu::C
     zeros_like::Z
     target_layers::Vector{Int}  # target block counts whose residual rows feed `fc`, in order
+    shortlist::Union{Nothing, ShortlistHead}
+    scratch::_DFlashScratch
 end
 
 """
@@ -77,6 +176,9 @@ function DFlashDraft(
     d_head::Int,
     target_layers::AbstractVector{<:Integer}=Int[],
     cpu=CPUBackend(),
+    shortlist::Union{Nothing, ShortlistHead}=nothing,
+    shortlist_k::Int=0,
+    shortlist_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing,
 )
     ctx >= 1 || error("DFlashDraft: ctx must be positive, got $ctx")
     block_size >= 2 || error("DFlashDraft: block_size must be at least 2, got $block_size")
@@ -127,6 +229,29 @@ function DFlashDraft(
     )
     kc = [zeros(Float32, d_head, n_kv_heads, ctx) for _ in layers]
     vc = [zeros(Float32, d_head, n_kv_heads, ctx) for _ in layers]
+    ffn_max = maximum(lay -> lay.gate.shape[1], layers)
+    vocab = target.lm_head.shape[1]
+    sh = _resolve_shortlist(
+        target.lm_head;
+        shortlist,
+        shortlist_k,
+        shortlist_ids,
+        max_rows=max(block_size - 1, 1),
+    )
+    sc = _dflash_scratch(
+        block_size,
+        dim,
+        qdim,
+        kdim,
+        2 * conv_kernel * ng,
+        ffn_max,
+        rank,
+        top_k,
+        n_heads,
+        n_kv_heads,
+        d_head,
+        vocab,
+    )
     return DFlashDraft(
         target,
         collect(layers),
@@ -155,6 +280,8 @@ function DFlashDraft(
         cpu,
         zl,
         collect(Int, target_layers),
+        sh,
+        sc,
     )
 end
 
@@ -208,7 +335,14 @@ _dflash_conv_load(hdr, info) = reshape(
 Loads a dflash drafter GGUF. The drafter has no embedding or lm_head of its
 own, so `target` (a `load_gguf` tensors tuple) supplies both.
 """
-function load_dflash_draft(path::AbstractString; ctx::Int, target)
+function load_dflash_draft(
+    path::AbstractString;
+    ctx::Int,
+    target,
+    shortlist::Union{Nothing, ShortlistHead}=nothing,
+    shortlist_k::Int=0,
+    shortlist_ids::Union{Nothing, AbstractVector{<:Integer}}=nothing,
+)
     hdr = gguf_header(path)
     kv = hdr.kv
     arch = String(get(kv, "general.architecture", ""))
@@ -302,6 +436,9 @@ function load_dflash_draft(path::AbstractString; ctx::Int, target)
         n_kv_heads=n_kv,
         d_head,
         target_layers,
+        shortlist,
+        shortlist_k,
+        shortlist_ids,
     )
 end
 
@@ -316,12 +453,15 @@ function _df_rmsnorm!(y::AbstractVector, x::AbstractVector, w::AbstractVector, e
     return y
 end
 
-function _df_rmsnorm_rows(X::AbstractMatrix, w::FrozenParameter, eps::Real)
-    Y = similar(X)
+function _df_rmsnorm_rows!(Y::AbstractMatrix, X::AbstractMatrix, w::FrozenParameter, eps::Real)
     for r in axes(X, 1)
         _df_rmsnorm!(view(Y, r, :), view(X, r, :), w.storage, eps)
     end
     return Y
+end
+
+function _df_rmsnorm_rows(X::AbstractMatrix, w::FrozenParameter, eps::Real)
+    return _df_rmsnorm_rows!(similar(X), X, w, eps)
 end
 
 # NeoX (half-split) rotary embedding of one head vector at position `pos`.
@@ -359,11 +499,61 @@ function _dflash_heads!(
     return X
 end
 
+# y = X * W' over all rows, writing in place into `dst` without per-call matrix allocs.
+function _dflash_proj!(m::DFlashDraft, dst::AbstractMatrix, X::AbstractMatrix, w)
+    q = _window_quant(w)
+    if q !== nothing && _quant_native(q.ggml_type)
+        _quant_matmul!(dst, X, q)
+        return dst
+    end
+    ws = w.storage
+    if m.cpu isa CPUBackend && _backend_storage_root(ws) isa Array &&
+       eltype(dst) === Float32 && eltype(X) === Float32 && eltype(ws) === Float32
+        mul!(dst, X, transpose(ws))
+        return dst
+    end
+    nin = size(X, 2)
+    nout = size(dst, 2)
+    sc = m.scratch
+    if nin <= size(sc.x_row, 2) && nout <= size(sc.y_row, 2)
+        xr = view(sc.x_row, :, 1:nin)
+        yr = view(sc.y_row, :, 1:nout)
+    else
+        xr = m.zeros_like((1, nin))
+        yr = m.zeros_like((1, nout))
+    end
+    xa = Activation(; shape=(1, nin), storage=xr)
+    ya = Activation(; shape=(1, nout), storage=yr)
+    wl = DecodeWorkload()
+    for t in axes(X, 1)
+        _win_load!(xr, X, t)
+        matmul!(m.cpu, ya, xa, w, wl)
+        _win_store!(dst, t, yr)
+    end
+    return dst
+end
+
 # y = X * W' over all rows, with the drafter's workload and zeros.
 function _dflash_proj(m::DFlashDraft, X::AbstractMatrix, w)
     dst = zeros(Float32, size(X, 1), w.shape[1])
-    _window_matmul!(m.cpu, dst, X, w, DecodeWorkload(), m.zeros_like)
-    return dst
+    return _dflash_proj!(m, dst, X, w)
+end
+
+# Rows of an embedding-shaped table for token ids (0-based), written into `E`.
+function _dflash_table_rows!(
+    m::DFlashDraft,
+    E::AbstractMatrix,
+    table::EmbeddingTable,
+    toks::AbstractVector{Int},
+)
+    embedding_lookup!(
+        m.cpu,
+        Activation(; shape=size(E), storage=E),
+        table,
+        toks,
+        DecodeWorkload(),
+    )
+    return E
 end
 
 # Rows of an embedding-shaped table for token ids (0-based).
@@ -373,21 +563,15 @@ function _dflash_table_rows(
     toks::AbstractVector{Int},
 )
     E = zeros(Float32, length(toks), table.shape[2])
-    embedding_lookup!(
-        m.cpu,
-        Activation(; shape=size(E), storage=E),
-        table,
-        collect(Int, toks),
-        DecodeWorkload(),
-    )
-    return E
+    return _dflash_table_rows!(m, E, table, collect(Int, toks))
 end
 
 # The dynamic depthwise conv of one block, `side` 0 or 1. Channel c of group
 # grp = (c-1) ÷ G takes its taps from dyn[i, 1 + grp + n_groups*(a + K*side)]
 # plus the static base. Row i reads rows i-a for a in 0:K-1, and rows before
 # the block's first row are zero.
-function _dflash_conv(
+function _dflash_conv!(
+    out::AbstractMatrix,
     hid::AbstractMatrix,
     dyn::AbstractMatrix,
     base::AbstractArray{<:Any, 3},
@@ -397,11 +581,11 @@ function _dflash_conv(
     B, dim = size(hid)
     K = size(base, 2)
     ng = div(dim, G)
-    out = zeros(Float32, B, dim)
-    for i in 1:B, c in 1:dim
+    kmax = min(K, B) - 1
+    @inbounds for i in 1:B, c in 1:dim
         grp = div(c - 1, G)
         acc = 0.0f0
-        for a in 0:(min(K, B)-1)
+        for a in 0:kmax
             i - a >= 1 || break
             w = dyn[i, 1+grp+ng*(a+K*side)] + base[c, a+1, side+1]
             acc += w * hid[i-a, c]
@@ -409,6 +593,17 @@ function _dflash_conv(
         out[i, c] = acc
     end
     return out
+end
+
+function _dflash_conv(
+    hid::AbstractMatrix,
+    dyn::AbstractMatrix,
+    base::AbstractArray{<:Any, 3},
+    side::Int,
+    G::Int,
+)
+    B, dim = size(hid)
+    return _dflash_conv!(zeros(Float32, B, dim), hid, dyn, base, side, G)
 end
 
 # Indices (1-based) of the k largest entries, highest first. Ties go to the
@@ -478,41 +673,100 @@ function _dflash_walk(cands, scores; p_min::Real=0.0, n_min::Int=0)
     return length(out) < n_min ? Int[] : out
 end
 
+# Zero-alloc block forward into `m.scratch.t_norm[1:B, :]`.
+# Returns `(t_view, logits_view)` where `logits_view` reads `m.shortlist` if set
+# or lazily allocated `m.scratch.logits_full` otherwise (unless `force_full=true`).
+function _dflash_block!(
+    m::DFlashDraft,
+    ids::AbstractVector{Int},
+    n_draft::Int;
+    force_full::Bool=false,
+)
+    (; target, eps) = m
+    sc = m.scratch
+    L = length(ids)
+    B = n_draft + 1
+    dim = m.fc.shape[1]
+    qdim = m.n_heads * m.d_head
+    kdim = m.n_kv_heads * m.d_head
+    conv_dyn_dim = size(sc.ad, 2)
+
+    toks = view(sc.toks, 1:B)
+    toks[1] = ids[L]
+    @inbounds for i in 2:B
+        toks[i] = m.mask_token
+    end
+    inpL = view(sc.inpL, 1:B, 1:dim)
+    _dflash_table_rows!(m, inpL, target.embedding, toks)
+
+    nn = view(sc.nn, 1:B, 1:dim)
+    ad = view(sc.ad, 1:B, 1:conv_dyn_dim)
+    conv_out = view(sc.conv_out, 1:B, 1:dim)
+    q = view(sc.q, 1:B, 1:qdim)
+    kb = view(sc.kb, 1:B, 1:kdim)
+    vb = view(sc.vb, 1:B, 1:kdim)
+    att = view(sc.att, 1:B, 1:qdim)
+    o = view(sc.o, 1:B, 1:dim)
+    ffn_inp = view(sc.ffn_inp, 1:B, 1:dim)
+    y = view(sc.y, 1:B, 1:dim)
+
+    for (l, lay) in enumerate(m.layers)
+        _df_rmsnorm_rows!(nn, inpL, lay.attn_norm, eps)
+        _dflash_proj!(m, ad, nn, lay.attn_conv_proj)
+        _dflash_conv!(conv_out, nn, ad, lay.attn_conv_base, 0, m.conv_group)
+        _dflash_proj!(m, q, conv_out, lay.wq)
+        _dflash_proj!(m, kb, conv_out, lay.wk)
+        _dflash_proj!(m, vb, conv_out, lay.wv)
+        _dflash_heads!(q, lay.q_norm, m.n_heads, m.d_head, L - 1, eps, m.theta)
+        _dflash_heads!(kb, lay.k_norm, m.n_kv_heads, m.d_head, L - 1, eps, m.theta)
+        _dflash_block_attn!(m, att, l, q, kb, vb, L)
+        _dflash_proj!(m, o, att, lay.wo)
+        _dflash_conv!(conv_out, o, ad, lay.attn_conv_base, 1, m.conv_group)
+        @inbounds for j in 1:dim, i in 1:B
+            ffn_inp[i, j] = conv_out[i, j] + inpL[i, j]
+        end
+
+        _df_rmsnorm_rows!(nn, ffn_inp, lay.ffn_norm, eps)
+        _dflash_proj!(m, ad, nn, lay.ffn_conv_proj)
+        _dflash_conv!(conv_out, nn, ad, lay.ffn_conv_base, 0, m.conv_group)
+        ffn = lay.gate.shape[1]
+        gt = view(sc.gt, 1:B, 1:ffn)
+        up = view(sc.up, 1:B, 1:ffn)
+        act = view(sc.act, 1:B, 1:ffn)
+        _dflash_proj!(m, gt, conv_out, lay.gate)
+        _dflash_proj!(m, up, conv_out, lay.up)
+        @inbounds for j in 1:ffn, i in 1:B
+            g = gt[i, j]
+            act[i, j] = g * (1.0f0 / (1.0f0 + exp(-g))) * up[i, j]
+        end
+        _dflash_proj!(m, y, act, lay.down)
+        _dflash_conv!(conv_out, y, ad, lay.ffn_conv_base, 1, m.conv_group)
+        @inbounds for j in 1:dim, i in 1:B
+            inpL[i, j] = conv_out[i, j] + ffn_inp[i, j]
+        end
+    end
+
+    t_norm = view(sc.t_norm, 1:B, 1:dim)
+    _df_rmsnorm_rows!(t_norm, inpL, m.output_norm, eps)
+    t_draft = view(t_norm, 2:B, 1:dim)
+    if !force_full && m.shortlist !== nothing
+        lg = _shortlist_logits!(m.shortlist, t_draft)
+        return t_norm, lg
+    end
+    vocab = target.lm_head.shape[1]
+    if sc.logits_full === nothing || size(sc.logits_full, 1) < n_draft || size(sc.logits_full, 2) != vocab
+        sc.logits_full = zeros(Float32, max(m.block_size - 1, n_draft), vocab)
+    end
+    lg = view(sc.logits_full::Matrix{Float32}, 1:n_draft, 1:vocab)
+    _dflash_proj!(m, lg, t_draft, target.lm_head)
+    return t_norm, lg
+end
+
 # Block forward. Returns the normed block rows (B, dim) and the logits of block
 # rows 2..B (n_draft, vocab). The persistent caches are read, never written.
 function _dflash_block(m::DFlashDraft, ids::AbstractVector{Int}, n_draft::Int)
-    (; target, cpu, eps) = m
-    L = length(ids)
-    B = n_draft + 1
-    toks = vcat(ids[L], fill(m.mask_token, n_draft))
-    inpL = _dflash_table_rows(m, target.embedding, toks)
-    for (l, lay) in enumerate(m.layers)
-        nn = _df_rmsnorm_rows(inpL, lay.attn_norm, eps)
-        ad = _dflash_proj(m, nn, lay.attn_conv_proj)
-        nn = _dflash_conv(nn, ad, lay.attn_conv_base, 0, m.conv_group)
-        q = _dflash_proj(m, nn, lay.wq)
-        kb = _dflash_proj(m, nn, lay.wk)
-        vb = _dflash_proj(m, nn, lay.wv)
-        _dflash_heads!(q, lay.q_norm, m.n_heads, m.d_head, L - 1, eps, m.theta)
-        _dflash_heads!(kb, lay.k_norm, m.n_kv_heads, m.d_head, L - 1, eps, m.theta)
-        att = _dflash_block_attn(m, l, q, kb, vb, L)
-        o = _dflash_proj(m, att, lay.wo)
-        o = _dflash_conv(o, ad, lay.attn_conv_base, 1, m.conv_group)
-        ffn_inp = o .+ inpL
-        x = _df_rmsnorm_rows(ffn_inp, lay.ffn_norm, eps)
-        fd = _dflash_proj(m, x, lay.ffn_conv_proj)
-        x = _dflash_conv(x, fd, lay.ffn_conv_base, 0, m.conv_group)
-        gt = _dflash_proj(m, x, lay.gate)
-        up = _dflash_proj(m, x, lay.up)
-        act = gt .* (1 ./ (1 .+ exp.(-gt))) .* up
-        y = _dflash_proj(m, act, lay.down)
-        y = _dflash_conv(y, fd, lay.ffn_conv_base, 1, m.conv_group)
-        inpL = y .+ ffn_inp
-    end
-    t = _df_rmsnorm_rows(inpL, m.output_norm, eps)
-    logits = zeros(Float32, n_draft, target.lm_head.shape[1])
-    _window_matmul!(cpu, logits, t[2:B, :], target.lm_head, DecodeWorkload(), m.zeros_like)
-    return t, logits
+    t_norm, lg = _dflash_block!(m, ids, n_draft; force_full=true)
+    return copy(t_norm), copy(lg)
 end
 
 # Attention for the block's B query rows over the context rows 1..L-1 and all B
@@ -520,8 +774,95 @@ end
 # r-1. A context row is kept while its distance to the query is below the
 # sliding window. The block is not causal. Each (row, head) pair is one job;
 # large calls split the jobs across threads.
-function _dflash_block_attn(
+struct _DFlashAttnRunner{QT, KT, VT, OT}
+    qt::QT
+    kt::KT
+    vt::VT
+    outt::OT
+    attn_sc::Matrix{Float64}
+    kc::Array{Float32, 3}
+    vc::Array{Float32, 3}
+    L::Int
+    B::Int
+    d::Int
+    nh::Int
+    group::Int
+    win::Int
+    scale::Float32
+end
+
+function (r::_DFlashAttnRunner)(js)
+    qt = r.qt
+    kt = r.kt
+    vt = r.vt
+    outt = r.outt
+    attn_sc = r.attn_sc
+    kc = r.kc
+    vc = r.vc
+    L = r.L
+    B = r.B
+    d = r.d
+    nh = r.nh
+    group = r.group
+    win = r.win
+    scale = r.scale
+    @inbounds for job in js
+        i = div(job - 1, nh) + 1
+        hd = mod(job - 1, nh) + 1
+        kvh = div(hd - 1, group) + 1
+        qp = L + i - 2
+        r_lo = max(1, qp - win + 2)
+        nk = 0
+        for row in r_lo:(L-1)
+            nk += 1
+            s = 0.0f0
+            @simd for e in 1:d
+                s += qt[e, hd, i] * kc[e, kvh, row]
+            end
+            attn_sc[nk, job] = s * scale
+        end
+        for j in 1:B
+            nk += 1
+            s = 0.0f0
+            @simd for e in 1:d
+                s += qt[e, hd, i] * kt[e, kvh, j]
+            end
+            attn_sc[nk, job] = s * scale
+        end
+        mx = attn_sc[1, job]
+        for z in 2:nk
+            v = attn_sc[z, job]
+            v > mx && (mx = v)
+        end
+        tot = 0.0
+        for z in 1:nk
+            v = exp(attn_sc[z, job] - mx)
+            attn_sc[z, job] = v
+            tot += v
+        end
+        inv_tot = 1.0 / tot
+        z = 0
+        for row in r_lo:(L-1)
+            z += 1
+            w = Float32(attn_sc[z, job] * inv_tot)
+            @simd for e in 1:d
+                outt[e, hd, i] += w * vc[e, kvh, row]
+            end
+        end
+        for j in 1:B
+            z += 1
+            w = Float32(attn_sc[z, job] * inv_tot)
+            @simd for e in 1:d
+                outt[e, hd, i] += w * vt[e, kvh, j]
+            end
+        end
+    end
+    return nothing
+end
+
+function _dflash_block_attn!(
     m::DFlashDraft,
+    out_mat::AbstractMatrix,
     l::Int,
     q::AbstractMatrix,
     kb::AbstractMatrix,
@@ -534,71 +875,93 @@ function _dflash_block_attn(
     nh = m.n_heads
     nkv = m.n_kv_heads
     group = div(nh, nkv)
-    scale = 1 / sqrt(d)
+    scale = 1.0f0 / sqrt(Float32(d))
     kc = m.kc[l]
     vc = m.vc[l]
-    # head vectors as contiguous columns, (d_head, heads, B)
-    qt = reshape(permutedims(Float32.(q)), d, nh, B)
-    kt = reshape(permutedims(Float32.(kb)), d, nkv, B)
-    vt = reshape(permutedims(Float32.(vb)), d, nkv, B)
-    outt = zeros(Float32, d, nh, B)
+    sc = m.scratch
+    B_max = size(sc.qt, 3)
     nmax = max(L - 1, 0) + B
     jobs = B * nh
-    function run(js)
-        sc = Vector{Float64}(undef, nmax)
-        @inbounds for job in js
-            i = div(job - 1, nh) + 1
-            hd = mod(job - 1, nh) + 1
-            kvh = div(hd - 1, group) + 1
-            qp = L + i - 2
-            r_lo = max(1, qp - m.window + 2)
-            nk = 0
-            for r in r_lo:(L-1)
-                nk += 1
-                s = 0.0f0
-                @simd for e in 1:d
-                    s += qt[e, hd, i] * kc[e, kvh, r]
-                end
-                sc[nk] = s * scale
-            end
-            for j in 1:B
-                nk += 1
-                s = 0.0f0
-                @simd for e in 1:d
-                    s += qt[e, hd, i] * kt[e, kvh, j]
-                end
-                sc[nk] = s * scale
-            end
-            mx = maximum(view(sc, 1:nk))
-            tot = 0.0
-            for z in 1:nk
-                sc[z] = exp(sc[z] - mx)
-                tot += sc[z]
-            end
-            z = 0
-            for r in r_lo:(L-1)
-                z += 1
-                w = Float32(sc[z] / tot)
-                @simd for e in 1:d
-                    outt[e, hd, i] += w * vc[e, kvh, r]
-                end
-            end
-            for j in 1:B
-                z += 1
-                w = Float32(sc[z] / tot)
-                @simd for e in 1:d
-                    outt[e, hd, i] += w * vt[e, kvh, j]
-                end
-            end
+    if B <= B_max
+        qt = view(sc.qt, :, :, 1:B)
+        kt = view(sc.kt, :, :, 1:B)
+        vt = view(sc.vt, :, :, 1:B)
+        outt = view(sc.outt, :, :, 1:B)
+        if size(sc.attn_sc, 1) < nmax || size(sc.attn_sc, 2) < jobs
+            sc.attn_sc = zeros(Float64, max(nmax, size(sc.attn_sc, 1)), max(jobs, size(sc.attn_sc, 2)))
         end
-        return nothing
-    end
-    if something(threaded, _attention_rows_threaded(jobs, nmax * d))
-        _attention_rows!(run, jobs)
+        attn_sc = sc.attn_sc
+        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, scale, nmax, jobs, threaded)
     else
-        run(1:jobs)
+        qt = Array{Float32, 3}(undef, d, nh, B)
+        kt = Array{Float32, 3}(undef, d, nkv, B)
+        vt = Array{Float32, 3}(undef, d, nkv, B)
+        outt = Array{Float32, 3}(undef, d, nh, B)
+        attn_sc = zeros(Float64, nmax, jobs)
+        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, scale, nmax, jobs, threaded)
     end
-    return permutedims(reshape(outt, nh * d, B))
+    return out_mat
+end
+
+function _dflash_attn_exec!(
+    out_mat::AbstractMatrix,
+    qt,
+    kt,
+    vt,
+    outt,
+    attn_sc::Matrix{Float64},
+    kc::Array{Float32, 3},
+    vc::Array{Float32, 3},
+    q::AbstractMatrix,
+    kb::AbstractMatrix,
+    vb::AbstractMatrix,
+    L::Int,
+    B::Int,
+    d::Int,
+    nh::Int,
+    nkv::Int,
+    group::Int,
+    win::Int,
+    scale::Float32,
+    nmax::Int,
+    jobs::Int,
+    threaded::Union{Nothing, Bool},
+)
+    @inbounds for i in 1:B
+        for hd in 1:nh, e in 1:d
+            qt[e, hd, i] = Float32(q[i, (hd - 1) * d + e])
+        end
+        for kvh in 1:nkv, e in 1:d
+            col = (kvh - 1) * d + e
+            kt[e, kvh, i] = Float32(kb[i, col])
+            vt[e, kvh, i] = Float32(vb[i, col])
+        end
+    end
+    fill!(outt, 0.0f0)
+    runner = _DFlashAttnRunner(qt, kt, vt, outt, attn_sc, kc, vc, L, B, d, nh, group, win, scale)
+    if something(threaded, _attention_rows_threaded(jobs, nmax * d))
+        _attention_rows!(runner, jobs)
+    else
+        runner(1:jobs)
+    end
+    @inbounds for i in 1:B, hd in 1:nh, e in 1:d
+        out_mat[i, (hd - 1) * d + e] = outt[e, hd, i]
+    end
+    return out_mat
+end
+
+function _dflash_block_attn(
+    m::DFlashDraft,
+    l::Int,
+    q::AbstractMatrix,
+    kb::AbstractMatrix,
+    vb::AbstractMatrix,
+    L::Int;
+    threaded::Union{Nothing, Bool}=nothing,
+)
+    B = size(q, 1)
+    out_mat = zeros(Float32, B, m.n_heads * m.d_head)
+    return _dflash_block_attn!(m, out_mat, l, q, kb, vb, L; threaded)
 end
 
 """
@@ -658,20 +1021,77 @@ function dflash_draft!(
     m.have >= L - 1 || error("dflash_draft!: context rows end at $(m.have), need $(L - 1)")
     n_draft = min(k, m.block_size - 1, m.ctx - L)
     n_draft <= 0 && return Int[]
-    t, lg = _dflash_block(m, ids, n_draft)
+    sc = m.scratch
+    t_norm, lg = _dflash_block!(m, ids, n_draft)
+    vocab_ids = m.shortlist === nothing ? nothing : m.shortlist.ids
     K = min(m.top_k, size(lg, 2))
-    cands = [_dflash_top_k(view(lg, i, :), K) for i in 1:n_draft]
-    unary = [Float32[lg[i, c+1] for c in cands[i]] for i in 1:n_draft]
-    G = _dflash_proj(m, t[2:(n_draft+1), :], m.sel_hidden)
-    gate = [collect(view(G, i, :)) for i in 1:n_draft]
-    cflat = reduce(vcat, cands)
-    succ_flat = _dflash_table_rows(m, m.sel_succ, cflat)
-    pred_flat = _dflash_table_rows(m, m.sel_pred, cflat)
-    anchor = _dflash_table_rows(m, m.sel_pred, [ids[L]])
-    succ_rows = [succ_flat[((i-1)*K+1):(i*K), :] for i in 1:n_draft]
-    pred_rows = [i == 1 ? anchor : pred_flat[((i-2)*K+1):((i-1)*K), :] for i in 1:n_draft]
-    scores = _dflash_select(cands, unary, gate, succ_rows, pred_rows)
-    return _dflash_walk(cands, scores; p_min, n_min)
+    K <= 0 && return Int[]
+    dim = m.fc.shape[1]
+    rank = m.rank
+
+    for i in 1:n_draft
+        _topk_logits_row!(sc.cands[i], sc.unary[i], view(lg, i, :), vocab_ids, K)
+        base = (i - 1) * K
+        @inbounds for j in 1:K
+            sc.cflat[base + j] = sc.cands[i][j]
+        end
+    end
+
+    G = view(sc.gate_mat, 1:n_draft, 1:rank)
+    _dflash_proj!(m, G, view(t_norm, 2:(n_draft + 1), 1:dim), m.sel_hidden)
+    ntot = n_draft * K
+    cflat_view = view(sc.cflat, 1:ntot)
+    succ_flat = view(sc.succ_flat, 1:ntot, 1:rank)
+    pred_flat = view(sc.pred_flat, 1:ntot, 1:rank)
+    _dflash_table_rows!(m, succ_flat, m.sel_succ, cflat_view)
+    _dflash_table_rows!(m, pred_flat, m.sel_pred, cflat_view)
+    sc.anchor_tok[1] = ids[L]
+    _dflash_table_rows!(m, sc.anchor_row, m.sel_pred, sc.anchor_tok)
+
+    j = 1
+    n_out = 0
+    @inbounds for i in 1:n_draft
+        P = i == 1 ? 1 : K
+        S = sc.scores[i]
+        s0 = (i - 1) * K
+        p0 = (i - 2) * K
+        for col in 1:P
+            for r in 1:K
+                acc = 0.0f0
+                if i == 1
+                    @simd for rr in 1:rank
+                        acc += succ_flat[s0 + r, rr] * sc.anchor_row[1, rr] * G[1, rr]
+                    end
+                else
+                    @simd for rr in 1:rank
+                        acc += succ_flat[s0 + r, rr] * pred_flat[p0 + col, rr] * G[i, rr]
+                    end
+                end
+                S[r, col] = acc + sc.unary[i][r]
+            end
+        end
+        kbest = 1
+        best_v = S[1, j]
+        for r in 2:K
+            v = S[r, j]
+            if v > best_v
+                best_v = v
+                kbest = r
+            end
+        end
+        if p_min > 0
+            total = 0.0
+            for r in 1:K
+                total += exp(Float64(S[r, j]) - Float64(best_v))
+            end
+            1.0 / total < p_min && break
+        end
+        n_out += 1
+        sc.out_ids[n_out] = sc.cands[i][kbest]
+        j = kbest
+    end
+    n_out < n_min && return Int[]
+    return sc.out_ids[1:n_out]
 end
 
 """

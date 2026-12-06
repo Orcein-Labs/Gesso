@@ -257,3 +257,172 @@ end
         end
     end
 end
+
+@testset "MTP ShortlistHead: zero-alloc readout, parity & reduced draft allocs" begin
+    ts = toy2_tensors()
+    vocab = size(ts.embedding.storage, 1)
+    plain = reference_generate(ts.model, ts, _MTP_PROMPT; max_new_tokens=12, eos_ids=())
+    base = _mtp_toy(ts)
+    head_sl = Gesso.Inference.MTPDraft(
+        base.model,
+        base.tensors,
+        base.eh_proj,
+        base.enorm,
+        base.hnorm;
+        ctx=_MTP_CTX,
+        shortlist_k=vocab,
+    )
+    @test head_sl.shortlist !== nothing
+    src = _MTPSource(head_sl, 3, Tuple{Int, Int}[])
+    st = GenerateState(_MTP_CTX)
+    try
+        ids = reference_generate(
+            ts.model,
+            ts,
+            _MTP_PROMPT;
+            max_new_tokens=12,
+            eos_ids=(),
+            state=st,
+            draft=src,
+            max_draft=3,
+            on_rows=(p, M) -> Gesso.Inference.mtp_rows!(src.m, p, M),
+        )
+        @test ids == plain
+    finally
+        close(st)
+    end
+
+    # Chained mtp_draft! after warmup allocates well below full window recreation
+    Gesso.Inference.reset!(head_sl)
+    calls, cb = _mtp_rows_log()
+    ids6 = reference_generate(ts.model, ts, _MTP_PROMPT; max_new_tokens=6, eos_ids=(), on_rows=cb)
+    for (p, M) in calls
+        Gesso.Inference.mtp_rows!(head_sl, p, M)
+    end
+    d_warm = Gesso.Inference.mtp_draft!(head_sl, ids6, 3)
+    @test length(d_warm) == 3
+    alloc_sl = @allocated Gesso.Inference._shortlist_logits!(head_sl.shortlist, head_sl.h_one)
+    @test alloc_sl == 0
+    alloc_mtp = @allocated Gesso.Inference.mtp_draft!(head_sl, ids6, 3)
+    @test alloc_mtp < 40_000
+end
+
+@testset "MTP load_mtp_draft: qwen35moe acceptance & MoE nextn draft" begin
+    function _mtp_ws!(io, s::AbstractString)
+        write(io, UInt64(sizeof(s)))
+        write(io, codeunits(s))
+    end
+    function _mtp_kv!(io, k::AbstractString, v)
+        _mtp_ws!(io, k)
+        if v isa AbstractString
+            write(io, UInt32(8)); _mtp_ws!(io, v)
+        elseif v isa AbstractVector{<:AbstractString}
+            write(io, UInt32(9)); write(io, UInt32(8)); write(io, UInt64(length(v)))
+            for s in v; _mtp_ws!(io, s); end
+        elseif v isa Integer
+            write(io, UInt32(4)); write(io, UInt32(v))
+        else
+            error("unsupported kv")
+        end
+    end
+    function _mtp_write_gguf(path::AbstractString, kvs::Vector{Pair{String, Any}}, tensors)
+        align = 32
+        io = IOBuffer()
+        write(io, b"GGUF", UInt32(3), UInt64(length(tensors)), UInt64(length(kvs)))
+        for (k, v) in kvs
+            _mtp_kv!(io, k, v)
+        end
+        offs = UInt64[]
+        cur = 0
+        for (_, _, _, bytes) in tensors
+            cur = cld(cur, align) * align
+            push!(offs, UInt64(cur))
+            cur += length(bytes)
+        end
+        for ((name, dims, t, _), off) in zip(tensors, offs)
+            _mtp_ws!(io, name)
+            write(io, UInt32(length(dims)))
+            for d in dims; write(io, UInt64(d)); end
+            write(io, UInt32(t), off)
+        end
+        hdr = take!(io)
+        out = IOBuffer()
+        write(out, hdr, zeros(UInt8, mod(-length(hdr), align)))
+        base = 0
+        for ((_, _, _, bytes), off) in zip(tensors, offs)
+            pad = Int(off) - base
+            pad > 0 && write(out, zeros(UInt8, pad))
+            write(out, bytes)
+            base = Int(off) + length(bytes)
+        end
+        open(path, "w") do f
+            write(f, take!(out))
+        end
+    end
+
+    dim, n_heads, n_kv, head_dim, vocab = 32, 2, 1, 16, 16
+    n_exp, n_used, eff = 4, 2, 32
+    f32_bytes(seed, n) = collect(reinterpret(UInt8, Float32[0.1f0 * sin(0.3f0 * i + seed) for i in 1:n]))
+    ones_bytes(n) = collect(reinterpret(UInt8, ones(Float32, n)))
+    q80_slab_bytes(n_rows) = begin
+        b = zeros(UInt8, n_rows * 34)
+        for r in 0:(n_rows - 1)
+            b[(r*34+1):(r*34+2)] .= reinterpret(UInt8, [Float16(0.05)])
+            b[(r*34+3):(r*34+34)] .= UInt8(1)
+        end
+        b
+    end
+
+    kvs = Pair{String, Any}[
+        "general.architecture" => "qwen35moe",
+        "qwen35moe.block_count" => 2,
+        "qwen35moe.nextn_predict_layers" => 1,
+        "qwen35moe.embedding_length" => dim,
+        "qwen35moe.attention.head_count" => n_heads,
+        "qwen35moe.attention.head_count_kv" => n_kv,
+        "qwen35moe.attention.key_length" => head_dim,
+        "qwen35moe.expert_count" => n_exp,
+        "qwen35moe.expert_used_count" => n_used,
+        "qwen35moe.expert_feed_forward_length" => eff,
+        "qwen35moe.expert_shared_feed_forward_length" => eff,
+        "qwen35moe.full_attention_interval" => 2,
+        "tokenizer.ggml.tokens" => String["tok$i" for i in 0:(vocab - 1)],
+    ]
+    tensors = [
+        ("token_embd.weight", [dim, vocab], 0, f32_bytes(1.0f0, dim * vocab)),
+        ("blk.1.attn_norm.weight", [dim], 0, ones_bytes(dim)),
+        ("blk.1.post_attention_norm.weight", [dim], 0, ones_bytes(dim)),
+        ("blk.1.attn_q.weight", [dim, 2 * n_heads * head_dim], 0, f32_bytes(2.0f0, dim * 2 * n_heads * head_dim)),
+        ("blk.1.attn_q_norm.weight", [head_dim], 0, ones_bytes(head_dim)),
+        ("blk.1.attn_k.weight", [dim, n_kv * head_dim], 0, f32_bytes(3.0f0, dim * n_kv * head_dim)),
+        ("blk.1.attn_k_norm.weight", [head_dim], 0, ones_bytes(head_dim)),
+        ("blk.1.attn_v.weight", [dim, n_kv * head_dim], 0, f32_bytes(4.0f0, dim * n_kv * head_dim)),
+        ("blk.1.attn_output.weight", [n_heads * head_dim, dim], 0, f32_bytes(5.0f0, dim * n_heads * head_dim)),
+        ("blk.1.ffn_gate_inp.weight", [dim, n_exp], 0, f32_bytes(6.0f0, dim * n_exp)),
+        ("blk.1.ffn_gate_exps.weight", [dim, eff, n_exp], 8, q80_slab_bytes(eff * n_exp)),
+        ("blk.1.ffn_up_exps.weight", [dim, eff, n_exp], 8, q80_slab_bytes(eff * n_exp)),
+        ("blk.1.ffn_down_exps.weight", [eff, dim, n_exp], 8, q80_slab_bytes(dim * n_exp)),
+        ("blk.1.ffn_gate_shexp.weight", [dim, eff], 0, f32_bytes(7.0f0, dim * eff)),
+        ("blk.1.ffn_up_shexp.weight", [dim, eff], 0, f32_bytes(8.0f0, dim * eff)),
+        ("blk.1.ffn_down_shexp.weight", [eff, dim], 0, f32_bytes(9.0f0, eff * dim)),
+        ("blk.1.ffn_gate_inp_shexp.weight", [dim, 1], 0, f32_bytes(10.0f0, dim)),
+        ("blk.1.nextn.eh_proj.weight", [2 * dim, dim], 0, f32_bytes(11.0f0, 2 * dim * dim)),
+        ("blk.1.nextn.enorm.weight", [dim], 0, ones_bytes(dim)),
+        ("blk.1.nextn.hnorm.weight", [dim], 0, ones_bytes(dim)),
+        ("blk.1.nextn.shared_head_norm.weight", [dim], 0, ones_bytes(dim)),
+    ]
+    tmpdir = mktempdir()
+    try
+        gpath = joinpath(tmpdir, "qwen35moe_mtp.gguf")
+        _mtp_write_gguf(gpath, kvs, tensors)
+        head = Gesso.Inference.load_mtp_draft(gpath; ctx=16, shortlist_k=vocab)
+        @test head.model.blocks[1].ffn !== nothing
+        @test head.shortlist !== nothing && length(head.shortlist.ids) == vocab
+        Gesso.Inference.mtp_rows!(head, 1, zeros(Float32, 2, dim))
+        d = Gesso.Inference.mtp_draft!(head, [1, 2, 3], 2)
+        @test length(d) == 2
+        @test all(id -> 0 <= id < vocab, d)
+    finally
+        rm(tmpdir; recursive=true, force=true)
+    end
+end
