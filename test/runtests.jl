@@ -296,6 +296,7 @@ using Gesso: reference_prefill, reference_generate
     # carried state, host-storage refusal) vs the F64 CPU oracle; named skip
     # without a device.
     include("test_lava_hybrid.jl")
+    include("test_lava_verify_window.jl")
     include("test_lava_gdn_reference.jl")
     include("test_lava_qwen4exp.jl")
     include("test_lava_spark25.jl")

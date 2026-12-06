@@ -1793,9 +1793,28 @@ _prefill_window_enabled() = !env_disabled(:prefill_window)
 # keeps the per-row prefill. A dense model has no GDN block to window, and its
 # per-row prefill is the reference the dense decode is checked against, so it
 # stays on that path even though it now has a decode scratch.
-function _prefill_window_ok(tensors, gdn_conv, gdn_rec, h, cpu_scratch)
-    cpu_scratch === nothing && return false
+_window_backend_ok(::Any, tensors, gdn_conv, gdn_rec) = false
+_window_matmul_batched_ok(::Any) = false
+_window_head_batched_ok(::Any) = false
+_window_attn_rows_device!(args...; kw...) = false
+_window_gdn_device!(args...; kw...) = false
+_commit_window_device!(rec, m::Int, gdn_conv, gdn_rec, bi::Int) = false
+
+function _prefill_window_ok(
+    tensors,
+    gdn_conv,
+    gdn_rec,
+    h,
+    cpu_scratch;
+    cpu=nothing,
+    on_taps=nothing,
+)
     _prefill_window_enabled() || return false
+    if cpu_scratch === nothing
+        return on_taps !== nothing &&
+               cpu !== nothing &&
+               _window_backend_ok(cpu, tensors, gdn_conv, gdn_rec)
+    end
     any(bt -> _block_mixer(bt) === :linear_attention, tensors.blocks) || return false
     for (bi, bt) in enumerate(tensors.blocks)
         _block_mixer(bt) === :linear_attention || continue
@@ -2240,13 +2259,15 @@ function _reference_generate(
                     ctx=st.ctx,
                     row=_decode_row_type(mx, tensors),
                 ) : nothing
+            _backend_window_release!(st.win_scratch)
+            st.win_scratch = on_cpu ? nothing : _BackendWindowScratch()
             st.pending === nothing || _restore_pending!(st)
         end
         kc, vc, h = st.kc, st.vc, st.h
         g4_scratch = _Gemma4Scratch()
         all_g4 = all(bt -> haskey(bt, :gemma4_layer), tensors.blocks)
-        gdn_conv, gdn_rec, gdn_scratch, cpu_scratch =
-            st.gdn_conv, st.gdn_rec, st.gdn_scratch, st.cpu_scratch
+        gdn_conv, gdn_rec, gdn_scratch, cpu_scratch, win_scratch =
+            st.gdn_conv, st.gdn_rec, st.gdn_scratch, st.cpu_scratch, st.win_scratch
         kdim = n_kv_heads * d_head
         qdim = n_heads * d_head
         hidden_ffn = model.blocks[1].ffn.hidden
@@ -2269,12 +2290,12 @@ function _reference_generate(
         inv_freq = tensors_rope_inv_freq(tensors, d_head; theta)
         t_prefill = time_ns()
         chunk = _prefill_chunk(P)
-        win_ok = _prefill_window_ok(tensors, gdn_conv, gdn_rec, h, cpu_scratch)
+        win_ok = _prefill_window_ok(tensors, gdn_conv, gdn_rec, h, cpu_scratch; cpu, on_taps)
         on_taps === nothing ||
             win_ok ||
             throw(
                 ArgumentError(
-                    "reference_generate: taps need the window prefill path (CPU hybrid)",
+                    "reference_generate: taps need a supported window prefill path",
                 ),
             )
         s1 = n0
@@ -2316,11 +2337,13 @@ function _reference_generate(
                     head=false,
                     taps,
                     commit=true,
+                    win_scratch,
                 )
                 _commit_window!(win, n, gdn_conv, gdn_rec, h)
                 on_rows === nothing ||
                     on_rows(s0, _final_normed_rows(tensors, win.hwin, cpu, wd; eps))
                 _window_taps!(on_taps, win, s0, n)
+                _window_release!(win)
                 at_boundary = ckpt_at > 0 && s1 == ckpt_at
                 if s1 < P && (at_boundary || (ckpt_every > 0 && s1 % ckpt_every == 0))
                     _generate_checkpoint!(st, s1, ckpt_slots; pinned=at_boundary)
@@ -2642,6 +2665,7 @@ function _reference_generate(
                         theta,
                         inv_freq,
                         rotary_dim,
+                        win_scratch,
                     )
                     Spec.observe!(draft, d, accepted)
                     spec_windows += 1
@@ -2679,6 +2703,7 @@ function _reference_generate(
                     rotary_dim,
                     head=false,
                     taps,
+                    win_scratch,
                 )
             tap_win === nothing || _commit_window!(tap_win, 1, gdn_conv, gdn_rec, h)
             tap_win === nothing && _decode_step!(
@@ -2711,6 +2736,7 @@ function _reference_generate(
             on_rows === nothing ||
                 on_rows(P + steps, _final_normed_rows(tensors, h.storage, cpu, wd; eps))
             _window_taps!(on_taps, tap_win, P + steps, 1)
+            tap_win === nothing || _window_release!(tap_win)
             _profile_token_end(tok_t0, true)
             if timing
                 println(
@@ -2813,13 +2839,16 @@ end
 # gives for it. Without a final RMSNorm the rows are copied as they are.
 function _final_normed_rows(tensors, X::AbstractMatrix, cpu, wl; eps::Real=1e-6)
     n, dim = size(X)
-    out = Matrix{Float32}(undef, n, dim)
     final_rms = haskey(tensors, :final_rms) ? tensors.final_rms : nothing
+    if final_rms === nothing && !(X isa Array)
+        return Float32.(Array(X))
+    end
+    out = Matrix{Float32}(undef, n, dim)
     T = eltype(X)
     row = Activation(; shape=(1, dim), storage=fill!(similar(X, T, (1, dim)), zero(T)))
     normed = Activation(; shape=(1, dim), storage=fill!(similar(X, T, (1, dim)), zero(T)))
     for t in 1:n
-        @views row.storage[1, :] .= X[t, :]
+        _win_load!(row.storage, X, t)
         final_rms === nothing || rmsnorm!(cpu, normed, row, final_rms, wl; eps)
         src = final_rms === nothing ? row.storage : normed.storage
         @views out[t, :] .= Array(src)[1, :]

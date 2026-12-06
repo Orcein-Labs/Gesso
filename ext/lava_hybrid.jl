@@ -806,3 +806,280 @@ function Gesso.Inference._shared_gate_add!(::LavaBackend, y, x, sd, gvec)
     )
     return y
 end
+
+# --- Verify-window GDN device execution + shadow replay on LavaBackend ------
+
+struct _LavaGDNWindowRec
+    bi::Int
+    T::Int
+    ksz::Int
+    nv::Int
+    dk::Int
+    dv::Int
+    conv_out::Lava.LavaArray{Float32, 2}
+    rec_out::Lava.LavaArray{Float32, 3}
+    mixed::Lava.LavaArray{Float32, 2}
+    qn::Lava.LavaArray{Float64, 3}
+    kn::Lava.LavaArray{Float64, 3}
+    v::Lava.LavaArray{Float32, 3}
+    decay::Lava.LavaArray{Float32, 2}
+    beta::Lava.LavaArray{Float32, 2}
+    core::Lava.LavaArray{Float32, 3}
+end
+
+@kernel cpu=false function _lava_gdn_split_qkv_kernel!(
+    q,
+    k,
+    v,
+    @Const(conved),
+    nk::Int,
+    nv::Int,
+    dk::Int,
+    dv::Int,
+    conv_dim::Int,
+    total::Int,
+)
+    i = @index(Global)
+    i <= total || return
+    c = (i - 1) % conv_dim + 1
+    t = (i - 1) ÷ conv_dim + 1
+    val = conved[t, c]
+    qdim = nk * dk
+    if c <= qdim
+        h = (c - 1) ÷ dk + 1
+        d = (c - 1) % dk + 1
+        q[t, h, d] = val
+    elseif c <= 2 * qdim
+        cc = c - qdim
+        h = (cc - 1) ÷ dk + 1
+        d = (cc - 1) % dk + 1
+        k[t, h, d] = val
+    else
+        cc = c - 2 * qdim
+        hh = (cc - 1) ÷ dv + 1
+        j = (cc - 1) % dv + 1
+        v[t, hh, j] = val
+    end
+end
+
+function Gesso.Inference._window_gdn_device!(
+    cpu::LavaBackend,
+    bt,
+    spec,
+    hwin,
+    W,
+    wl,
+    win_zl,
+    conv_in,
+    rec_in,
+    eps,
+    cache,
+    bi::Int;
+    shared=nothing,
+)
+    (conv_in isa Lava.LavaArray{Float32, 2} && rec_in isa Lava.LavaArray{Float32, 3}) ||
+        return false
+    G = Gesso.Inference
+    mx = spec.mixer
+    nk = mx.num_key_heads
+    nv = mx.num_value_heads
+    dk = mx.key_head_dim
+    dv = mx.value_head_dim
+    ksz = mx.conv_kernel_dim
+    tiled = mx.v_head_tiled
+    T = size(hwin, 1)
+    conv_dim = 2 * nk * dk + nv * dv
+    value_dim = nv * dv
+    kb = KA.get_backend(hwin)
+    bq = kb.dispatch_bq
+    slot = shared !== nothing ? (:gdn, 0) : (:gdn, bi)
+    rkey = (conv_dim, value_dim, nk, nv, dk, dv, T, size(rec_in), size(conv_in))
+    bufs_rec = G._window_reuse!(cache, slot, rkey) do
+        qn0 = Lava.LavaArray{Float64}(undef, T, nv, dk; bq=bq)
+        kn0 = Lava.LavaArray{Float64}(undef, T, nv, dk; bq=bq)
+        if win_zl isa G._ZerosArena
+            push!(win_zl.held, qn0)
+            push!(win_zl.held, kn0)
+        end
+        (
+            win_zl(size(conv_in)),
+            win_zl(size(rec_in)),
+            win_zl((T, conv_dim)),
+            qn0,
+            kn0,
+            win_zl((T, nv, dv)),
+            win_zl((T, nv)),
+            win_zl((T, nv)),
+            win_zl((T, nv, dv)),
+        )
+    end
+    conv_out, rec_out, mixed, qn, kn, v, decay, beta, core = bufs_rec
+    tkey = (T, nk, nv, dk, dv, conv_dim)
+    tmps = G._window_reuse!(cache, :gdn_tmp, tkey) do
+        (
+            win_zl((T, conv_dim)),
+            win_zl((T, nk, dk)),
+            win_zl((T, nk, dk)),
+            win_zl((T, nv)),
+            win_zl((T, nv)),
+            win_zl((T, nv)),
+        )
+    end
+    conved, q, k, gdn_a, gdn_b, g_buf = tmps
+
+    copyto!(conv_out, conv_in)
+    copyto!(rec_out, rec_in)
+
+    rmsnorm!(
+        cpu,
+        Activation(; shape=size(W.normed), storage=W.normed),
+        Activation(; shape=size(hwin), storage=hwin),
+        bt.attn_rms,
+        wl;
+        eps,
+    )
+    G._window_matmul_shared!(
+        cpu,
+        (mixed, W.zc),
+        W.normed,
+        (bt.wgdn_qkv, bt.wgdn_z),
+        wl,
+        win_zl,
+    )
+    G._window_matmul_shared!(
+        cpu,
+        (gdn_a, gdn_b),
+        W.normed,
+        (bt.wgdn_a, bt.wgdn_b),
+        wl,
+        win_zl,
+    )
+    G._causal_conv1d_silu!(cpu, conved, mixed, bt.wgdn_conv.storage, conv_out)
+    total_conv = T * conv_dim
+    _lava_gdn_split_qkv_kernel!(kb)(
+        q,
+        k,
+        v,
+        conved,
+        nk,
+        nv,
+        dk,
+        dv,
+        conv_dim,
+        total_conv;
+        ndrange=total_conv,
+        workgroupsize=_LAVA_WG1,
+    )
+    G._gdn_gate_params!(
+        cpu,
+        g_buf,
+        beta,
+        gdn_a,
+        gdn_b,
+        bt.wgdn_A_log.storage,
+        bt.wgdn_dt_bias.storage,
+    )
+    n_heads_t = T * nv
+    _gdn_reference_kernel(_lava_gdn_decay_reference_kernel!, kb)(
+        decay,
+        g_buf,
+        n_heads_t;
+        ndrange=n_heads_t,
+    )
+    _gdn_reference_kernel(_lava_gdn_qk_reference_kernel!, kb)(
+        qn,
+        kn,
+        q,
+        k,
+        Int(nk),
+        Int(nv ÷ nk),
+        tiled,
+        true,
+        1.0 / sqrt(Float64(dk)),
+        1.0e-6,
+        Int(nv),
+        Int(dk),
+        n_heads_t;
+        ndrange=n_heads_t,
+    )
+    _gdn_reference_kernel(_lava_gdn_recur_reference_kernel!, kb)(
+        core,
+        qn,
+        kn,
+        v,
+        decay,
+        beta,
+        rec_out,
+        Int(nv),
+        Int(dk),
+        Int(dv),
+        Int(T),
+        nv * dv;
+        ndrange=nv * dv,
+    )
+    G._gdn_gnorm_merge!(cpu, W.gdn_merged, core, W.zc, bt.wgdn_norm, eps)
+    G._window_matmul!(cpu, W.sub, W.gdn_merged, bt.wgdn_o, wl, win_zl)
+    return _LavaGDNWindowRec(
+        bi,
+        T,
+        ksz,
+        nv,
+        dk,
+        dv,
+        conv_out,
+        rec_out,
+        mixed,
+        qn,
+        kn,
+        v,
+        decay,
+        beta,
+        core,
+    )
+end
+
+function Gesso.Inference._commit_window_device!(
+    rec::_LavaGDNWindowRec,
+    m::Int,
+    gdn_conv,
+    gdn_rec,
+    bi::Int,
+)
+    if m < rec.T && !Gesso.Inference._VERIFY_WINDOW_SKIP_REPLAY[]
+        kb = KA.get_backend(rec.rec_out)
+        conv_dim = size(rec.mixed, 2)
+        if rec.ksz > 1
+            nconv = conv_dim * (rec.ksz - 1)
+            _lava_conv_state_kernel!(kb)(
+                rec.conv_out,
+                gdn_conv[bi],
+                rec.mixed,
+                Int(m),
+                conv_dim,
+                rec.ksz,
+                nconv;
+                ndrange=nconv,
+                workgroupsize=_LH_WG,
+            )
+        end
+        copyto!(rec.rec_out, gdn_rec[bi])
+        _gdn_reference_kernel(_lava_gdn_recur_reference_kernel!, kb)(
+            rec.core,
+            rec.qn,
+            rec.kn,
+            rec.v,
+            rec.decay,
+            rec.beta,
+            rec.rec_out,
+            Int(rec.nv),
+            Int(rec.dk),
+            Int(rec.dv),
+            Int(m),
+            rec.nv * rec.dv;
+            ndrange=rec.nv * rec.dv,
+        )
+    end
+    copyto!(gdn_conv[bi], rec.conv_out)
+    copyto!(gdn_rec[bi], rec.rec_out)
+    return true
+end

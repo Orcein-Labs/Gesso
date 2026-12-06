@@ -83,6 +83,77 @@ struct _VerifyWindow{H <: AbstractMatrix}
     recs::Vector{Any}
     tapX::Matrix{Float32}
     cache::Union{Nothing, Dict{Any, Any}}
+    arena::Any
+end
+
+_VerifyWindow(
+    T::Int,
+    hwin::H,
+    logits::AbstractMatrix,
+    preds::Vector{Int},
+    recs::Vector{Any},
+    tapX::Matrix{Float32},
+    cache::Union{Nothing, Dict{Any, Any}},
+) where {H <: AbstractMatrix} = _VerifyWindow{H}(T, hwin, logits, preds, recs, tapX, cache, nothing)
+
+struct _BackendWindowScratch
+    window::Dict{Any, Any}
+end
+_BackendWindowScratch() = _BackendWindowScratch(Dict{Any, Any}())
+
+_sync_before_release!(::Any) = false
+
+function _sync_window_obj!(x)
+    if x isa AbstractArray
+        return _sync_before_release!(x)
+    elseif x isa Tuple || x isa AbstractVector
+        for e in x
+            _sync_window_obj!(e) && return true
+        end
+    elseif x isa NamedTuple || x isa Dict
+        for v in values(x)
+            _sync_window_obj!(v) && return true
+        end
+    elseif x isa Activation
+        return _sync_before_release!(x.storage)
+    end
+    return false
+end
+
+function _release_window_obj!(x)
+    if x isa AbstractArray
+        _release_storage!(x)
+    elseif x isa Tuple || x isa AbstractVector
+        foreach(_release_window_obj!, x)
+    elseif x isa NamedTuple
+        foreach(_release_window_obj!, values(x))
+    elseif x isa Dict
+        foreach(_release_window_obj!, values(x))
+    elseif x isa Activation
+        _release_storage!(x.storage)
+    end
+    return nothing
+end
+
+_backend_window_release!(::Nothing) = nothing
+function _backend_window_release!(s::_BackendWindowScratch)
+    for hit in values(s.window)
+        if hit isa Tuple && length(hit) >= 2 && _sync_window_obj!(hit[2])
+            break
+        end
+    end
+    for hit in values(s.window)
+        hit isa Tuple && length(hit) >= 2 && _release_window_obj!(hit[2])
+    end
+    empty!(s.window)
+    return nothing
+end
+
+function _window_release!(win::_VerifyWindow)
+    win.arena === nothing && return nothing
+    _sync_window_obj!(win.arena.held)
+    _arena_release!(win.arena)
+    return nothing
 end
 
 # Windows up to this many rows reuse their buffers through the decode scratch, so
@@ -91,8 +162,8 @@ end
 # alive for the rest of the session.
 const _WINDOW_REUSE_MAX_T = 32
 
-_window_cache(cpu_scratch, T::Int) =
-    cpu_scratch === nothing || T > _WINDOW_REUSE_MAX_T ? nothing : cpu_scratch.window
+_window_cache(scratch, T::Int) =
+    scratch === nothing || T > _WINDOW_REUSE_MAX_T ? nothing : scratch.window
 
 # Buffers from `make()`, kept in `cache[slot]` with `key`. A hit zeroes them, so
 # a reused buffer starts as a fresh one would. A new key replaces the slot.
@@ -102,6 +173,10 @@ function _window_reuse!(make, cache, slot, key)
     if hit !== nothing && hit[1] == key
         foreach(b -> fill!(b, zero(eltype(b))), hit[2])
         return hit[2]
+    end
+    if hit !== nothing
+        _sync_window_obj!(hit[2])
+        _release_window_obj!(hit[2])
     end
     bufs = make()
     cache[slot] = (key, bufs)
@@ -116,9 +191,12 @@ function _window_tap_copy!(
     hwin::AbstractMatrix,
     dim::Int,
 )
+    isempty(taps) && return tapX
+    any(==(b), taps) || return tapX
+    src = hwin isa Array ? hwin : Array(hwin)
     for (k, tb) in enumerate(taps)
         tb == b || continue
-        @views tapX[:, ((k-1)*dim+1):(k*dim)] .= hwin
+        @views tapX[:, ((k-1)*dim+1):(k*dim)] .= src
     end
     return tapX
 end
@@ -126,6 +204,9 @@ end
 # Row copies between the (T, n) window matrices and the one-row (1, n) buffers
 # that the single-token decode kernels take. The arithmetic runs on the same
 # one-row storage as decode, so per-row results are decode's bits.
+@inline _copy_row_to_1d_storage!(dst::AbstractMatrix, src::AbstractMatrix, row::Int) =
+    (copyto!(vec(dst), view(src, row, :)); dst)
+
 _win_load!(dst::AbstractArray, src::AbstractMatrix, t::Int) =
     (copyto!(vec(dst), view(src, t, :)); dst)
 _win_store!(dst::AbstractMatrix, t::Int, src::AbstractArray) =
@@ -160,6 +241,10 @@ _window_quant(w) =
 # whole window through the multi-column dot. Any other weight runs one (1, n)
 # product per row, which is what decode runs, so the bits match by construction.
 function _window_matmul!(cpu, dst::AbstractMatrix, x::AbstractMatrix, w, wl, zeros_like)
+    if _window_matmul_batched_ok(cpu)
+        matmul!(cpu, Activation(; shape=size(dst), storage=dst), Activation(; shape=size(x), storage=x), w, wl)
+        return dst
+    end
     q = _window_quant(w)
     if q !== nothing && _quant_native(q.ggml_type)
         _quant_matmul!(dst, x, q)
@@ -385,6 +470,22 @@ function _window_gdn_block!(
     shared=nothing,
 )
     T = size(hwin, 1)
+    dev_rec = _window_gdn_device!(
+        cpu,
+        bt,
+        spec,
+        hwin,
+        W,
+        wl,
+        zeros_like,
+        conv_in,
+        rec_in,
+        eps,
+        cache,
+        bi;
+        shared,
+    )
+    dev_rec === false || return dev_rec
     sc === nothing && error(
         "verify window: a GDN block needs the CPU decode scratch (the window runs on the CPU path)",
     )
@@ -528,6 +629,30 @@ function _window_attn_block!(
         )
         @decode_sub :attn_outproj cpu _window_matmul!(cpu, W.sub, W.attn_merged, bt.wo, wl, zeros_like)
         return W.sub
+    elseif _window_attn_rows_device!(
+        cpu,
+        bt,
+        bi,
+        kc,
+        vc,
+        W,
+        shared,
+        wl,
+        tensors,
+        zeros_like,
+        base;
+        n_heads,
+        n_kv_heads,
+        d_head,
+        group,
+        eps,
+        theta,
+        inv_freq,
+        rotary_dim,
+    )
+        haskey(bt, :wattn_gate) && _sigmoid_mul!(cpu, W.attn_merged, W.attn_merged, W.gate)
+        @decode_sub :attn_outproj cpu _window_matmul!(cpu, W.sub, W.attn_merged, bt.wo, wl, zeros_like)
+        return W.sub
     end
     for t in 1:T
         _win_load!(bufs.q.storage, W.q, t)
@@ -668,6 +793,10 @@ function _window_shared(like, shared, slot::Symbol, dims::Dims)
     key = (typeof(like), dims)
     hit = get(shared, slot, nothing)
     hit !== nothing && hit[1] == key && return hit[2]
+    if hit !== nothing
+        _sync_before_release!(hit[2])
+        _release_storage!(hit[2])
+    end
     a = similar(like, dims)
     shared[slot] = (key, a)
     return a
@@ -813,13 +942,28 @@ end
 # over the window. The argmax is taken per row by the caller.
 function _window_head!(tensors, hwin::AbstractMatrix, W, bufs, cpu, wl, zeros_like; eps)
     final_rms = haskey(tensors, :final_rms) ? tensors.final_rms : nothing
-    for t in axes(hwin, 1)
-        _win_load!(bufs.hp.storage, hwin, t)
+    if _window_head_batched_ok(cpu)
         if final_rms === nothing
-            _win_store!(W.hn, t, bufs.hp.storage)
+            copyto!(W.hn, hwin)
         else
-            rmsnorm!(cpu, bufs.normed2, bufs.hp, final_rms, wl; eps)
-            _win_store!(W.hn, t, bufs.normed2.storage)
+            rmsnorm!(
+                cpu,
+                Activation(; shape=size(W.hn), storage=W.hn),
+                Activation(; shape=size(hwin), storage=hwin),
+                final_rms,
+                wl;
+                eps,
+            )
+        end
+    else
+        for t in axes(hwin, 1)
+            _win_load!(bufs.hp.storage, hwin, t)
+            if final_rms === nothing
+                _win_store!(W.hn, t, bufs.hp.storage)
+            else
+                rmsnorm!(cpu, bufs.normed2, bufs.hp, final_rms, wl; eps)
+                _win_store!(W.hn, t, bufs.normed2.storage)
+            end
         end
     end
     _window_matmul!(cpu, W.logits, W.hn, tensors.lm_head, wl, zeros_like)
@@ -839,6 +983,52 @@ end
 # is committed as soon as the block ends, exactly as `_commit_window!` with m = T
 # would, so the blocks share one set of record buffers; the window then keeps no
 # records and `_commit_window!` only takes the last hidden row.
+function _window_row_buffers(
+    cache,
+    cpu_scratch,
+    win_zl,
+    dim::Int,
+    kdim::Int,
+    qdim::Int,
+    n_heads::Int,
+    n_kv_heads::Int,
+    d_head::Int,
+    hidden_ffn::Int,
+)
+    if cpu_scratch !== nothing || cache === nothing
+        return _decode_row_buffers(
+            cpu_scratch,
+            win_zl,
+            dim,
+            kdim,
+            qdim,
+            n_heads,
+            n_kv_heads,
+            d_head,
+            hidden_ffn,
+        )
+    end
+    bkey = (dim, kdim, qdim, n_heads, n_kv_heads, d_head, hidden_ffn)
+    hit = get(cache, :row_bufs, nothing)
+    if hit !== nothing && hit[1] == bkey
+        return hit[2]
+    end
+    hit === nothing || _release_window_obj!(hit[2])
+    bufs = _decode_row_buffers(
+        cpu_scratch,
+        win_zl,
+        dim,
+        kdim,
+        qdim,
+        n_heads,
+        n_kv_heads,
+        d_head,
+        hidden_ffn,
+    )
+    cache[:row_bufs] = (bkey, bufs)
+    return bufs
+end
+
 function _decode_window!(
     model,
     tensors,
@@ -863,6 +1053,7 @@ function _decode_window!(
     head::Bool=true,
     taps::AbstractVector{Int}=Int[],
     commit::Bool=false,
+    win_scratch=nothing,
 )
     T = length(toks)
     T >= 1 || error("verify window: empty window")
@@ -871,10 +1062,16 @@ function _decode_window!(
     kdim = n_kv_heads * d_head
     qdim = n_heads * d_head
     zeros_like = _decode_zeros_like(cpu, tensors)
+    scratch = cpu_scratch !== nothing ? cpu_scratch : win_scratch
+    cache = _window_cache(scratch, T)
+    base_zl = cpu_scratch === nothing ? _zeros_like_factory(cpu, tensors) : zeros_like
+    win_arena = (cpu_scratch === nothing && cache === nothing) ? _ZerosArena(base_zl) : nothing
+    win_zl = win_arena !== nothing ? win_arena : base_zl
     hidden_ffn = model.blocks[1].ffn.hidden
-    bufs = _decode_row_buffers(
+    bufs = _window_row_buffers(
+        cache,
         cpu_scratch,
-        zeros_like,
+        win_zl,
         dim,
         kdim,
         qdim,
@@ -883,7 +1080,9 @@ function _decode_window!(
         d_head,
         hidden_ffn,
     )
-    hwin = zeros_like((T, dim))
+    hwin = _window_reuse!(cache, :hwin, (cpu_scratch === nothing, T, dim)) do
+        (win_zl((T, dim)),)
+    end[1]
     embedding_lookup!(
         cpu,
         Activation(; shape=(T, dim), storage=hwin),
@@ -891,13 +1090,27 @@ function _decode_window!(
         collect(toks),
         wl,
     )
-    conv_dim = cpu_scratch === nothing ? 0 : size(cpu_scratch.mixed, 2)
-    value_dim = cpu_scratch === nothing ? 0 : cpu_scratch.nv * cpu_scratch.dv
-    cache = _window_cache(cpu_scratch, T)
+    has_gdn = any(bt -> _block_mixer(bt) === :linear_attention, tensors.blocks)
+    conv_dim = if cpu_scratch !== nothing
+        size(cpu_scratch.mixed, 2)
+    elseif has_gdn && haskey(tensors, :spec) && tensors.spec !== nothing && tensors.spec.mixer !== nothing
+        mx = tensors.spec.mixer
+        2 * mx.num_key_heads * mx.key_head_dim + mx.num_value_heads * mx.value_head_dim
+    else
+        0
+    end
+    value_dim = if cpu_scratch !== nothing
+        cpu_scratch.nv * cpu_scratch.dv
+    elseif has_gdn && haskey(tensors, :spec) && tensors.spec !== nothing && tensors.spec.mixer !== nothing
+        mx = tensors.spec.mixer
+        mx.num_value_heads * mx.value_head_dim
+    else
+        0
+    end
     wkey = (typeof(hwin), T, dim, kdim, qdim, conv_dim, value_dim, hidden_ffn, vocab, head)
     W = _window_reuse!(cache, :W, wkey) do
         _window_buffers(
-            zeros_like,
+            win_zl,
             T,
             dim,
             kdim,
@@ -922,8 +1135,15 @@ function _decode_window!(
     end
     recs = Vector{Any}(nothing, length(model.blocks))
     # per-window buffers the blocks hand to each other (attention row arrays, and
-    # with `commit` the GDN records); they die with the window
-    shared = Dict{Symbol, Any}()
+    # with `commit` the GDN records); reused when cached, released when ephemeral
+    shared = if cache === nothing
+        Dict{Symbol, Any}()
+    else
+        hit = get!(cache, :shared_dict) do
+            (nothing, Dict{Symbol, Any}())
+        end
+        hit[2]
+    end
     for (bi, blk) in enumerate(model.blocks)
         bt = tensors.blocks[bi]
         if _block_mixer(bt) === :linear_attention
@@ -935,7 +1155,7 @@ function _decode_window!(
                 bufs,
                 cpu,
                 wl,
-                zeros_like,
+                win_zl,
                 gdn_conv[bi],
                 gdn_rec[bi],
                 cpu_scratch,
@@ -946,11 +1166,13 @@ function _decode_window!(
             )
             if commit
                 rec = recs[bi]
-                gdn_conv[bi] .= _gdn_conv_rebuild(gdn_conv[bi], rec.mixed, T)
-                # the displaced state is dead (checkpoints copy), so the next
-                # block writes its state there
-                shared[:gdn_spare] = gdn_rec[bi]
-                gdn_rec[bi] = rec.rec_out
+                if !_commit_window_device!(rec, T, gdn_conv, gdn_rec, bi)
+                    gdn_conv[bi] .= _gdn_conv_rebuild(gdn_conv[bi], rec.mixed, T)
+                    # the displaced state is dead (checkpoints copy), so the next
+                    # block writes its state there
+                    shared[:gdn_spare] = gdn_rec[bi]
+                    gdn_rec[bi] = rec.rec_out
+                end
                 recs[bi] = nothing
             end
             subT = W.sub
@@ -966,7 +1188,7 @@ function _decode_window!(
                 cpu,
                 wl,
                 tensors,
-                zeros_like,
+                win_zl,
                 cpu_scratch,
                 base;
                 n_heads,
@@ -980,19 +1202,28 @@ function _decode_window!(
                 shared,
             )
         end
-        _window_ffn_block!(bt, hwin, subT, W, bufs, cpu, wl, zeros_like; eps)
+        _window_ffn_block!(bt, hwin, subT, W, bufs, cpu, wl, win_zl; eps)
         _window_tap_copy!(tapX, taps, bi, hwin, dim)
     end
 
     if head
-        logits = _window_head!(tensors, hwin, W, bufs, cpu, wl, zeros_like; eps)
+        logits = _window_head!(tensors, hwin, W, bufs, cpu, wl, win_zl; eps)
+        logits_host = logits isa Array ? logits : Array(logits)
         preds = Vector{Int}(undef, T)
         for t in 1:T
-            preds[t] = _greedy_id(view(logits, t, :))
+            preds[t] = _greedy_id(view(logits_host, t, :))
         end
-        return _VerifyWindow(T, hwin, logits, preds, recs, tapX, cache)
+        if cache === nothing && cpu_scratch === nothing
+            _sync_window_obj!(shared)
+            _release_window_obj!(shared)
+        end
+        return _VerifyWindow(T, hwin, logits, preds, recs, tapX, cache, win_arena)
     end
-    return _VerifyWindow(T, hwin, W.logits, Int[], recs, tapX, cache)
+    if cache === nothing && cpu_scratch === nothing
+        _sync_window_obj!(shared)
+        _release_window_obj!(shared)
+    end
+    return _VerifyWindow(T, hwin, W.logits, Int[], recs, tapX, cache, win_arena)
 end
 
 # Rebuilds the conv state after the first `m` window inputs. The state holds the
@@ -1018,6 +1249,7 @@ function _commit_window!(win::_VerifyWindow, m::Int, gdn_conv, gdn_rec, h::Activ
     for bi in eachindex(win.recs)
         rec = win.recs[bi]
         rec === nothing && continue
+        _commit_window_device!(rec, m, gdn_conv, gdn_rec, bi) && continue
         if m < win.T && !_VERIFY_WINDOW_SKIP_REPLAY[]
             _pool_run_chunks!(_GDNWindowChunk(gdn_rec[bi], rec.rec_out, rec, m), rec.nslab)
         end
@@ -1027,7 +1259,7 @@ function _commit_window!(win::_VerifyWindow, m::Int, gdn_conv, gdn_rec, h::Activ
         win.cache === nothing || (win.cache[(:spare, bi)] = gdn_rec[bi])
         gdn_rec[bi] = rec.rec_out
     end
-    @views h.storage[1, :] .= win.hwin[m, :]
+    _copy_row_to_1d_storage!(h.storage, win.hwin, m)
     return h
 end
 
@@ -1075,6 +1307,7 @@ function _verify_window_round!(
     on_rows=nothing,
     on_taps=nothing,
     taps=Int[],
+    win_scratch=nothing,
     kw...,
 )
     k = length(dids)
@@ -1094,6 +1327,7 @@ function _verify_window_round!(
         gdn_rec,
         cpu_scratch;
         taps,
+        win_scratch,
         kw...,
     )
     # row i predicts the token after toks[i], so it checks draft d_i
@@ -1114,6 +1348,7 @@ function _verify_window_round!(
             _commit_window!(win, i, gdn_conv, gdn_rec, h)
             _window_rows!(on_rows, tensors, win, base, i, cpu, wl; kw...)
             _window_taps!(on_taps, win, base, i)
+            _window_release!(win)
             append!(sids, @view toks[1:i])
             return (steps, i, true, -1)
         end
@@ -1121,6 +1356,7 @@ function _verify_window_round!(
     _commit_window!(win, n + 1, gdn_conv, gdn_rec, h)
     _window_rows!(on_rows, tensors, win, base, n + 1, cpu, wl; kw...)
     _window_taps!(on_taps, win, base, n + 1)
+    _window_release!(win)
     append!(sids, @view toks[1:(n+1)])
     return (steps, n, false, win.preds[n+1])
 end

@@ -47,6 +47,7 @@ mutable struct GenerateState
     ckpt_free::Vector{Any}  # buffers of dropped checkpoints, reused by the next capture
     pending::Any      # host payload of a loaded state, copied in by its first call
     fingerprint::Any  # model identity, stable across processes; nothing until bound
+    win_scratch::Any  # reusable device verify-window buffers; nothing on CPU or before first use
 end
 
 GenerateState(ctx::Integer) = (
@@ -67,11 +68,17 @@ GenerateState(ctx::Integer) = (
         Any[],
         nothing,
         nothing,
+        nothing,
     )
 )
 
 function Base.close(st::GenerateState)
-    st.arena === nothing || _arena_release!(st.arena)
+    _backend_window_release!(st.win_scratch)
+    st.win_scratch = nothing
+    if st.arena !== nothing
+        _sync_window_obj!(st.arena.held)
+        _arena_release!(st.arena)
+    end
     st.arena = st.key = st.kc = st.vc = st.h = nothing
     st.gdn_conv = st.gdn_rec = st.gdn_scratch = st.cpu_scratch = nothing
     st.pending = st.fingerprint = nothing
