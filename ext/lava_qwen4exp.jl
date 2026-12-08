@@ -430,18 +430,45 @@ function _q4x_dev_group_rms(x::Lava.LavaArray, nw::Int, w, eps)
     return y
 end
 
+@kernel cpu=false function _q4x_col_split_kernel!(a, b, src, n1::Int, T::Int, n_tot::Int)
+    i = @index(Global, Linear)
+    i <= n_tot || return
+    t = (i - 1) % T + 1
+    col = (i - 1) ÷ T + 1
+    if col <= n1
+        a[t, col] = src[t, col]
+    else
+        b[t, col - n1] = src[t, col]
+    end
+end
+
+function _q4x_dev_col_split(src::Lava.LavaArray{Float32, 2}, n1::Int)
+    T, F = size(src)
+    n2 = F - n1
+    a = Lava.LavaArray{Float32}(undef, T, n1)
+    b = Lava.LavaArray{Float32}(undef, T, n2)
+    _q4x_run!(_q4x_col_split_kernel!, src, T * F, a, b, src, n1, T)
+    return a, b
+end
+
 # Returns (mixed (T, NE), inj (T, HC) or nothing).
 function _q4x_dev_hc_mix(dm::LavaQwen4exp, x::Lava.LavaArray, pre::String; inject::Bool=true)
     cfg = dm.cpu.cfg
     NE, HC = cfg.n_embd, cfg.n_hc
     T = size(x, 1)
     xn = _q4x_dev_group_rms(x, NE, _q4x_dev_f32(dm, pre * "_norm.weight"), cfg.eps)
-    lo = _q4x_dmm(dm, xn, pre * "_down.weight")
+    dn_inj = pre * "_down_inject.weight"
+    if inject && haskey(dm.cpu.index, dn_inj)
+        di = _q4x_dmm(dm, xn, dn_inj)
+        lo, inj = _q4x_dev_col_split(di, size(di, 2) - HC)
+    else
+        lo = _q4x_dmm(dm, xn, pre * "_down.weight")
+        inj = inject ? _q4x_dmm(dm, xn, pre * "_inject.weight") : nothing
+    end
     lo .= (lo ./ Float32(HC)) ./ (1.0f0 .+ exp.(-lo ./ Float32(HC)))
     gate = _q4x_dmm(dm, lo, pre * "_up.weight")
     mixed = Lava.LavaArray{Float32}(undef, T, NE)
     _q4x_run!(_q4x_hc_mix_kernel!, mixed, T * NE, mixed, xn, gate, T, NE, HC)
-    inj = inject ? _q4x_dmm(dm, xn, pre * "_inject.weight") : nothing
     return mixed, inj
 end
 
@@ -542,11 +569,21 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     p = "blk.$il."
     T = size(x, 1)
     nk, dk, nv, dv = cfg.ssm_nk, cfg.ssm_dk, cfg.ssm_nv, cfg.ssm_dv
-    qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight")
-    z = _q4x_dmm(dm, x, p * "attn_gate.weight")
-    beta = _q4x_dmm(dm, x, p * "ssm_beta.weight")
+    if haskey(dm.cpu.index, p * "attn_qkv_gate.weight")
+        qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight")
+        qkv, z = _q4x_dev_col_split(qg, 2 * nk * dk + nv * dv)
+    else
+        qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight")
+        z = _q4x_dmm(dm, x, p * "attn_gate.weight")
+    end
+    if haskey(dm.cpu.index, p * "ssm_beta_alpha.weight")
+        ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight")
+        beta, alpha = _q4x_dev_col_split(ba, nv)
+    else
+        beta = _q4x_dmm(dm, x, p * "ssm_beta.weight")
+        alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight")
+    end
     beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
-    alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight")
     sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
     k = cfg.conv_kernel
     C = size(qkv, 2)
