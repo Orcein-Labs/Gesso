@@ -223,6 +223,47 @@ else
             _lq4_check(worst, "attn core", dev, ref)
         end
 
+        @testset "subgroup GQA attention core HD=256 (all 4 lanes)" begin
+            NH2, NKV2, HD2, T2, p02 = 4, 2, 256, 4, 5
+            L2 = p02 + T2
+            grp2 = NH2 ÷ NKV2
+            q2 = randn(rng, Float32, T2, NH2 * HD2)
+            K2 = randn(rng, Float32, L2, NKV2 * HD2)
+            V2 = randn(rng, Float32, L2, NKV2 * HD2)
+            ref2 = zeros(Float64, T2, NH2 * HD2)
+            for h in 0:(NH2-1), t in 1:T2
+                kb = (h ÷ grp2) * HD2
+                lim = p02 + t
+                sc = [sum(Float64(q2[t, h*HD2+d]) * K2[u, kb+d] for d in 1:HD2) / sqrt(HD2) for u in 1:lim]
+                wts = exp.(sc .- maximum(sc))
+                wts ./= sum(wts)
+                for d in 1:HD2
+                    ref2[t, h*HD2+d] = sum(wts[u] * V2[u, kb+d] for u in 1:lim)
+                end
+            end
+            dev2 = _lq4_ext._q4x_dev_attn_core(_lq4_dev(q2), _lq4_dev(K2), _lq4_dev(V2), p02, NH2, NKV2, HD2)
+            _lq4_check(worst, "attn core hd256", dev2, ref2)
+        end
+
+        @testset "multi-token tiled GEMV fast path (T = 2, 8, 12)" begin
+            nrows, ne0 = 32, 256
+            nblk = nrows * (ne0 >> 5)
+            raw_q8 = rand(rng, UInt8, 34 * nblk)
+            for b in 0:(nblk-1)
+                d = Float16((rand(rng) * 0.1 + 0.01) * (rand(rng) < 0.5 ? -1 : 1))
+                raw_q8[(34*b+1):(34*b+2)] .= reinterpret(UInt8, [d])
+            end
+            qm8 = _lq4_inf.QuantMatrix(raw_q8, 0, _lq4_inf.GGML_TYPE_Q8_0, ne0, nrows, div(ne0, 32) * 34, Int64(32))
+            W64 = Float64.(_lq4_inf._quant_host_f32(qm8))
+            dq8 = _lq4_ext._lq_upload(qm8)
+            for Tm in (2, 8, 12)
+                X = randn(rng, Float32, Tm, ne0) .* 0.1f0
+                Y = Lava.LavaArray{Float32}(zeros(Float32, Tm, nrows))
+                _lq4_ext._lq_matmul_fast!(Y, _lq4_dev(X), dq8)
+                _lq4_check(worst, "q8 tiled T=$Tm", Y, Float64.(X) * transpose(W64))
+            end
+        end
+
         println("per-op worst relative errors:")
         _lq4_print(worst)
     end

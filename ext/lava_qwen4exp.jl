@@ -25,6 +25,9 @@ struct LavaQwen4exp
     freq::Any
     bytes::Base.RefValue{Int64}
     cap::Int64            # weight budget, resolved once at construction
+    scratch::Dict{Tuple{Symbol,Tuple{Vararg{Int}}},Any}
+    hot_layers::Int
+    dense_total::Int64
 end
 
 # Device decode state. `host` keeps only the PLE token history, which the CPU
@@ -42,22 +45,45 @@ end
 function Gesso.Inference.qwen4exp_device(::LavaBackend, m::Gesso.Inference.Qwen4expModel)
     cfg = m.cfg
     freq = Float32[cfg.rope_base^(-2 * i / cfg.n_rot) for i in 0:(cfg.n_rot÷2-1)]
-    # Pools are keyed by the previous model's banks; its layer count does not apply.
+    hot_layers = 0
+    for il in 0:(cfg.n_layer-1)
+        p = "blk.$il."
+        haskey(m.index, p * "ffn_gate_exps.weight") || continue
+        g = Gesso.Inference._q4x_w(m, p * "ffn_gate_exps.weight")
+        u = Gesso.Inference._q4x_w(m, p * "ffn_up_exps.weight")
+        d = Gesso.Inference._q4x_w(m, p * "ffn_down_exps.weight")
+        if g isa Gesso.Inference.GgufQuantSlice &&
+           u isa Gesso.Inference.GgufQuantSlice &&
+           d isa Gesso.Inference.GgufQuantSlice &&
+           _lhot_eligible(g, u, d)
+            hot_layers += 1
+        end
+    end
+    hot_layers == 0 && (hot_layers = cfg.n_layer)
+    # Pools are keyed by the previous model's banks; set exact eligible layer count.
     _lhot_register!(())
+    _LHOT_NLAYERS[] = hot_layers
     return LavaQwen4exp(
         m,
         Dict{String,Any}(),
         Lava.LavaArray{Float32}(freq),
         Ref(Int64(0)),
         _q4x_weight_budget(cfg),
+        Dict{Tuple{Symbol,Tuple{Vararg{Int}}},Any}(),
+        hot_layers,
+        _q4x_total_dense_bytes(m, cfg.n_layer),
     )
 end
 
 # Free device-local bytes less the reserve. The device KV is Float32 for the
-# attention layers; decode is one token at a time, so no prefill pass is held.
+# attention layers; QSA layers enforce st.pos + T <= qsa_top_k, so reserve KV
+# for at most qsa_top_k tokens when any compress > 0.
 function _q4x_weight_budget(cfg::Gesso.Inference.Qwen4expConfig)
     G = Gesso.Inference
     ctx = G._gpu_budget_ctx()
+    if any(>(0), cfg.compress) && cfg.qsa_top_k > 0
+        ctx = min(ctx, cfg.qsa_top_k)
+    end
     kv_per_token = count(cfg.attn_layer) * 2 * cfg.n_head_kv * cfg.head_dim * 4
     floor = Int64(_lhot_env_int("GESSO_GPU_RESERVE_MIB", _LHOT_RESERVE_MIB)) << 20
     reserve = G._gpu_reserve(; kv_per_token, ctx, prefill=0, floor, blas=0,
@@ -159,20 +185,59 @@ function _q4x_dense_bytes(m::Gesso.Inference.Qwen4expModel, n_layers::Int)
     return total
 end
 
+function _q4x_total_dense_bytes(m::Gesso.Inference.Qwen4expModel, n_layers::Int)
+    total = Int64(_q4x_dense_bytes(m, n_layers))
+    for name in keys(m.index)
+        startswith(name, "blk.") && continue
+        startswith(name, "output") || continue
+        h = Gesso.Inference._q4x_w(m, name)
+        native = h isa Gesso.Inference.QuantMatrix && _lq_eligible(h) &&
+            !_q4x_direct_read(name)
+        total += native ? Int64(_lq_device_bytes(h)) :
+            (h isa Gesso.Inference.QuantMatrix ? Int64(h.nrows) * h.ne0 * 4 : Int64(sizeof(Float32.(h))))
+    end
+    return total
+end
+
 # --- device matmul ---------------------------------------------------------
 
-# Y = X * W' with W (out, in), dense F32 or a Lava quant matrix.
-function _q4x_gemm(X::Lava.LavaArray, W)
-    Y = Lava.LavaArray{Float32}(undef, size(X, 1), size(W, 1))
+const _Q4X_SCRATCH_MAX = 512
+
+function _q4x_buf(dm::LavaQwen4exp, tag::Symbol, dims::Tuple{Vararg{Int}}, own::Bool)
+    own || return Lava.LavaArray{Float32}(undef, dims...)
+    key = (tag, dims)
+    a = get(dm.scratch, key, nothing)
+    if a === nothing
+        # Drop references without calling unsafe_free! mid-forward so live scratch
+        # locals stay valid until GC (matching _lq_scratch).
+        length(dm.scratch) >= _Q4X_SCRATCH_MAX && empty!(dm.scratch)
+        a = Lava.LavaArray{Float32}(undef, dims...)
+        dm.scratch[key] = a
+    end
+    return a::Lava.LavaArray{Float32,length(dims)}
+end
+
+function _q4x_gemm!(Y::Lava.LavaArray, X::Lava.LavaArray, W)
     if W isa LavaDenseQuant
-        _lq_matmul!(Y, X, W)
+        _lq_matmul_fast!(Y, X, W)
     else
         mul!(Y, X, transpose(W), 1.0f0, 0.0f0)
     end
     return Y
 end
 
+function _q4x_gemm(X::Lava.LavaArray, W)
+    Y = Lava.LavaArray{Float32}(undef, size(X, 1), size(W, 1))
+    return _q4x_gemm!(Y, X, W)
+end
+
 _q4x_dmm(dm::LavaQwen4exp, X::Lava.LavaArray, name::String) = _q4x_gemm(X, _q4x_dev(dm, name))
+
+function _q4x_dmm(dm::LavaQwen4exp, X::Lava.LavaArray, name::String, tag::Symbol, own::Bool)
+    W = _q4x_dev(dm, name)
+    Y = _q4x_buf(dm, tag, (size(X, 1), size(W, 1)), own)
+    return _q4x_gemm!(Y, X, W)
+end
 
 # Launch helper: kernel f on the backend of ref, n work items, n appended as
 # the kernel's last argument for its bounds guard.
@@ -355,9 +420,74 @@ end
     x[t, b] = x1 * s + x2 * c
 end
 
-# Causal GQA attention for one (token, head): query row t at absolute position
-# p0+t-1 sees cache rows 1..p0+t. Three passes (max, sum, output) keep each
-# work item free of scratch arrays.
+# Subgroup online-softmax causal GQA attention for HD <= 256: one 64-lane
+# workgroup per (token, head), keeping q and accumulators in registers and
+# reading K/V in a single pass.
+@kernel cpu=false function _q4x_attn_sg_kernel!(o, q, K, V, scale::Float32, grp::Int, HD::Int, p0::Int, T::Int)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    t = (g - 1) % T + 1
+    h = (g - 1) ÷ T
+    kb = (h ÷ grp) * HD
+    qb = h * HD
+    lim = p0 + t
+    part = @localmem Float32 (64,)
+    sgs = Lava.subgroup_size()
+    sgid = (tl - 1) ÷ sgs
+    nsg = 64 ÷ sgs
+    lane0 = Lava.subgroup_lane() == 0
+    d1 = tl
+    d2 = tl + 64
+    d3 = tl + 128
+    d4 = tl + 192
+    q1 = d1 <= HD ? q[t, qb+d1] : 0.0f0
+    q2 = d2 <= HD ? q[t, qb+d2] : 0.0f0
+    q3 = d3 <= HD ? q[t, qb+d3] : 0.0f0
+    q4 = d4 <= HD ? q[t, qb+d4] : 0.0f0
+    o1 = 0.0f0
+    o2 = 0.0f0
+    o3 = 0.0f0
+    o4 = 0.0f0
+    mx = -Inf32
+    z = 0.0f0
+    for u in 1:lim
+        k1 = d1 <= HD ? K[u, kb+d1] : 0.0f0
+        k2 = d2 <= HD ? K[u, kb+d2] : 0.0f0
+        k3 = d3 <= HD ? K[u, kb+d3] : 0.0f0
+        k4 = d4 <= HD ? K[u, kb+d4] : 0.0f0
+        red = Lava.subgroup_add(q1 * k1 + q2 * k2 + q3 * k3 + q4 * k4)
+        if lane0
+            part[sgid+1] = red
+        end
+        @synchronize
+        tot = 0.0f0
+        for i in 1:nsg
+            tot += part[i]
+        end
+        sc = tot * scale
+        new_mx = max(mx, sc)
+        alpha = u == 1 ? 0.0f0 : exp(mx - new_mx)
+        w = exp(sc - new_mx)
+        z = z * alpha + w
+        mx = new_mx
+        v1 = d1 <= HD ? V[u, kb+d1] : 0.0f0
+        v2 = d2 <= HD ? V[u, kb+d2] : 0.0f0
+        v3 = d3 <= HD ? V[u, kb+d3] : 0.0f0
+        v4 = d4 <= HD ? V[u, kb+d4] : 0.0f0
+        o1 = o1 * alpha + w * v1
+        o2 = o2 * alpha + w * v2
+        o3 = o3 * alpha + w * v3
+        o4 = o4 * alpha + w * v4
+        @synchronize
+    end
+    invz = 1.0f0 / z
+    d1 <= HD && (o[t, qb+d1] = o1 * invz)
+    d2 <= HD && (o[t, qb+d2] = o2 * invz)
+    d3 <= HD && (o[t, qb+d3] = o3 * invz)
+    d4 <= HD && (o[t, qb+d4] = o4 * invz)
+end
+
+# Causal GQA attention fallback for HD > 256.
 @kernel cpu=false function _q4x_attn_kernel!(o, q, K, V, scale::Float32, grp::Int, HD::Int, p0::Int, T::Int, n::Int)
     i = @index(Global, Linear)
     i <= n || return
@@ -409,7 +539,95 @@ end
     dst[r, c] = r <= nold ? ov : nv
 end
 
-# Shared expert: shg = sh * sigm(sg[t]), out = moe + shg.
+@kernel cpu=false function _q4x_hc_split_silu_kernel!(lo, inj, src, n1::Int, HC::Int, T::Int, n_tot::Int)
+    i = @index(Global, Linear)
+    i <= n_tot || return
+    t = (i - 1) % T + 1
+    col = (i - 1) ÷ T + 1
+    if col <= n1
+        x = src[t, col] / Float32(HC)
+        lo[t, col] = x / (1.0f0 + exp(-x))
+    else
+        inj[t, col - n1] = src[t, col]
+    end
+end
+
+@kernel cpu=false function _q4x_silu_div_kernel!(y, x, scale::Float32, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    v = x[i] * scale
+    y[i] = v / (1.0f0 + exp(-v))
+end
+
+@kernel cpu=false function _q4x_gdn_ba_gate_kernel!(sp, g, beta, ba, dt, A, nv::Int, T::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T + 1
+    h = (i - 1) ÷ T + 1
+    beta[t, h] = 1.0f0 / (1.0f0 + exp(-ba[t, h]))
+    x = ba[t, nv+h] + dt[h]
+    s = x > 20.0f0 ? x : log(1.0f0 + exp(x))
+    sp[t, h] = s
+    g[t, h] = s * A[h]
+end
+
+@kernel cpu=false function _q4x_qkv_silu_split_kernel!(
+    qd, kd, vd, c, craw, write_c::Bool, T::Int, nk::Int, dk::Int, nv::Int, dv::Int, n::Int
+)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T + 1
+    col = (i - 1) ÷ T + 1
+    v = craw[t, col]
+    s = v / (1.0f0 + exp(-v))
+    write_c && (c[t, col] = s)
+    nq = nk * dk
+    if col <= nq
+        h = (col - 1) ÷ dk + 1
+        d = (col - 1) % dk + 1
+        qd[t, h, d] = s
+    elseif col <= 2 * nq
+        cc = col - nq
+        h = (cc - 1) ÷ dk + 1
+        d = (cc - 1) % dk + 1
+        kd[t, h, d] = s
+    else
+        cc = col - 2 * nq
+        h = (cc - 1) ÷ dv + 1
+        d = (cc - 1) % dv + 1
+        vd[t, h, d] = s
+    end
+end
+
+@kernel cpu=false function _q4x_attn_outgate_kernel!(og, o, gt, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    og[i] = o[i] * (1.0f0 / (1.0f0 + exp(-gt[i])))
+end
+
+@kernel cpu=false function _q4x_swiglu_kernel!(act, gs, us, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    g = gs[i]
+    act[i] = (g / (1.0f0 + exp(-g))) * us[i]
+end
+
+@kernel cpu=false function _q4x_ple_out_kernel!(out, conv_out, res, gated, conv, write_conv::Bool, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    c = conv[i]
+    s = c / (1.0f0 + exp(-c))
+    write_conv && (conv_out[i] = s)
+    out[i] = res[i] + gated[i] + s
+end
+
+@kernel cpu=false function _q4x_last_row_kernel!(dst, res, T::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    dst[1, i] = res[T, i]
+end
+
+# Shared expert + routed hits + misses: shg = sh * sigm(sg[t]), out = hits + misses + shg.
 @kernel cpu=false function _q4x_shgate_kernel!(shg, out, moe, sh, sg, T::Int, n::Int)
     i = @index(Global, Linear)
     i <= n || return
@@ -420,14 +638,30 @@ end
     out[t, c] = moe[t, c] + g
 end
 
+@kernel cpu=false function _q4x_shgate_fused_kernel!(
+    shg, out, moe, miss, has_hits::Bool, has_miss::Bool, sh, sg, T::Int, n::Int
+)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T + 1
+    g = sh[i] * (1.0f0 / (1.0f0 + exp(-sg[t])))
+    shg[i] = g
+    m = (has_hits ? moe[i] : 0.0f0) + (has_miss ? miss[i] : 0.0f0)
+    out[i] = m + g
+end
+
 # --- device ops (also called directly by the per-op tests) -------------------
 
-function _q4x_dev_group_rms(x::Lava.LavaArray, nw::Int, w, eps)
+function _q4x_dev_group_rms!(y::Lava.LavaArray, x::Lava.LavaArray, nw::Int, w, eps)
     T, F = size(x)
-    y = Lava.LavaArray{Float32}(undef, T, F)
     shared = size(w, 1) == nw
     _q4x_run!(_q4x_group_rms_kernel!, x, T * (F ÷ nw), y, x, w, nw, T, Float32(eps), shared)
     return y
+end
+
+function _q4x_dev_group_rms(x::Lava.LavaArray, nw::Int, w, eps)
+    T, F = size(x)
+    return _q4x_dev_group_rms!(Lava.LavaArray{Float32}(undef, T, F), x, nw, w, eps)
 end
 
 @kernel cpu=false function _q4x_col_split_kernel!(a, b, src, n1::Int, T::Int, n_tot::Int)
@@ -452,40 +686,50 @@ function _q4x_dev_col_split(src::Lava.LavaArray{Float32, 2}, n1::Int)
 end
 
 # Returns (mixed (T, NE), inj (T, HC) or nothing).
-function _q4x_dev_hc_mix(dm::LavaQwen4exp, x::Lava.LavaArray, pre::String; inject::Bool=true)
+function _q4x_dev_hc_mix(dm::LavaQwen4exp, x::Lava.LavaArray, pre::String;
+                         inject::Bool=true, own::Bool=false)
     cfg = dm.cpu.cfg
     NE, HC = cfg.n_embd, cfg.n_hc
     T = size(x, 1)
-    xn = _q4x_dev_group_rms(x, NE, _q4x_dev_f32(dm, pre * "_norm.weight"), cfg.eps)
+    xn = _q4x_dev_group_rms!(_q4x_buf(dm, :hc_xn, (T, size(x, 2)), own), x, NE,
+                             _q4x_dev_f32(dm, pre * "_norm.weight"), cfg.eps)
     dn_inj = pre * "_down_inject.weight"
     if inject && haskey(dm.cpu.index, dn_inj)
-        di = _q4x_dmm(dm, xn, dn_inj)
-        lo, inj = _q4x_dev_col_split(di, size(di, 2) - HC)
+        di = _q4x_dmm(dm, xn, dn_inj, :hc_di, own)
+        n_lo = size(di, 2) - HC
+        lo = _q4x_buf(dm, :hc_lo, (T, n_lo), own)
+        inj = _q4x_buf(dm, :hc_inj, (T, HC), own)
+        _q4x_run!(_q4x_hc_split_silu_kernel!, di, T * size(di, 2), lo, inj, di, n_lo, HC, T)
     else
-        lo = _q4x_dmm(dm, xn, pre * "_down.weight")
-        inj = inject ? _q4x_dmm(dm, xn, pre * "_inject.weight") : nothing
+        lo = _q4x_dmm(dm, xn, pre * "_down.weight", :hc_lo, own)
+        _q4x_run!(_q4x_silu_div_kernel!, lo, length(lo), lo, lo, 1.0f0 / Float32(HC))
+        inj = inject ? _q4x_dmm(dm, xn, pre * "_inject.weight", :hc_inj, own) : nothing
     end
-    lo .= (lo ./ Float32(HC)) ./ (1.0f0 .+ exp.(-lo ./ Float32(HC)))
-    gate = _q4x_dmm(dm, lo, pre * "_up.weight")
-    mixed = Lava.LavaArray{Float32}(undef, T, NE)
+    gate = _q4x_dmm(dm, lo, pre * "_up.weight", :hc_gate, own)
+    mixed = _q4x_buf(dm, :hc_cur, (T, NE), own)
     _q4x_run!(_q4x_hc_mix_kernel!, mixed, T * NE, mixed, xn, gate, T, NE, HC)
     return mixed, inj
+end
+
+function _q4x_dev_hc_combine!(y::Lava.LavaArray, cfg::Gesso.Inference.Qwen4expConfig, res, out, inj, fc::Int=0)
+    NE, HC = cfg.n_embd, cfg.n_hc
+    T = size(res, 1)
+    _q4x_run!(_q4x_hc_combine_kernel!, y, T * NE * HC, y, res, out, inj, T, NE, HC, fc)
+    return y
 end
 
 function _q4x_dev_hc_combine(cfg::Gesso.Inference.Qwen4expConfig, res, out, inj, fc::Int=0)
     NE, HC = cfg.n_embd, cfg.n_hc
     T = size(res, 1)
-    y = Lava.LavaArray{Float32}(undef, T, NE * HC)
-    _q4x_run!(_q4x_hc_combine_kernel!, y, T * NE * HC, y, res, out, inj, T, NE, HC, fc)
-    return y
+    return _q4x_dev_hc_combine!(Lava.LavaArray{Float32}(undef, T, NE * HC), cfg, res, out, inj, fc)
 end
 
 # Returns (y (T, C), newhist (H, C)); hist is read, never written.
-function _q4x_dev_conv(hist, x, w, k::Int, dil::Int)
+function _q4x_dev_conv(hist, x, w, k::Int, dil::Int; y=nothing)
     H = size(hist, 1)
     H >= (k - 1) * dil || error("qwen4exp: conv history has $H rows, needs $((k - 1) * dil)")
     T, C = size(x)
-    y = Lava.LavaArray{Float32}(undef, T, C)
+    y === nothing && (y = Lava.LavaArray{Float32}(undef, T, C))
     _q4x_run!(_q4x_conv_kernel!, y, T * C, y, hist, x, w, H, T, C, k, dil)
     newh = Lava.LavaArray{Float32}(undef, H, C)
     _q4x_run!(_q4x_hist_kernel!, newh, H * C, newh, hist, x, H, T, C)
@@ -511,12 +755,24 @@ function _q4x_dev_gdn_gate(alpha, dt, A)
 end
 
 # Causal GQA core: q (T, NH*HD) roped, K and V (L, NKV*HD) with L = p0 + T.
+function _q4x_dev_attn_core!(o::Lava.LavaArray, q, K, V, p0::Int, NH::Int, NKV::Int, HD::Int)
+    T = size(q, 1)
+    scale = Float32(1 / sqrt(HD))
+    if HD <= 256
+        _q4x_attn_sg_kernel!(KA.get_backend(o))(
+            o, q, K, V, scale, NH ÷ NKV, HD, p0, T;
+            ndrange=64 * T * NH, workgroupsize=(64,),
+        )
+    else
+        _q4x_run!(_q4x_attn_kernel!, o, T * NH, o, q, K, V, scale, NH ÷ NKV, HD, p0, T)
+    end
+    return o
+end
+
 function _q4x_dev_attn_core(q, K, V, p0::Int, NH::Int, NKV::Int, HD::Int)
     T = size(q, 1)
     o = Lava.LavaArray{Float32}(undef, T, NH * HD)
-    scale = Float32(1 / sqrt(HD))
-    _q4x_run!(_q4x_attn_kernel!, o, T * NH, o, q, K, V, scale, NH ÷ NKV, HD, p0, T)
-    return o
+    return _q4x_dev_attn_core!(o, q, K, V, p0, NH, NKV, HD)
 end
 
 function _q4x_dev_rope!(dm::LavaQwen4exp, x::Lava.LavaArray, nh::Int, p0::Int)
@@ -527,7 +783,7 @@ function _q4x_dev_rope!(dm::LavaQwen4exp, x::Lava.LavaArray, nh::Int, p0::Int)
     return x
 end
 
-_q4x_cat(::Nothing, new) = new
+_q4x_cat(::Nothing, new) = copy(new)
 function _q4x_cat(old::Lava.LavaArray, new::Lava.LavaArray)
     nold = size(old, 1)
     T, C = size(new)
@@ -543,24 +799,36 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     NE, HC = cfg.n_embd, cfg.n_hc
     p = "blk.$il."
     T = size(res, 1)
-    key = _q4x_dev_group_rms(_q4x_dmm(dm, emb, p * "ple_key.weight"), NE,
-        _q4x_dev_f32(dm, p * "ple_norm_key.weight"), cfg.eps)
-    val = _q4x_dmm(dm, emb, p * "ple_value.weight")
-    qry = _q4x_dev_group_rms(res, NE, _q4x_dev_f32(dm, p * "ple_norm_query.weight"), cfg.eps)
+    own = taps === nothing
+    key_w = _q4x_dmm(dm, emb, p * "ple_key.weight", :ple_keyw, own)
+    key = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_key, (T, HC * NE), own), key_w, NE,
+                              _q4x_dev_f32(dm, p * "ple_norm_key.weight"), cfg.eps)
+    val = _q4x_dmm(dm, emb, p * "ple_value.weight", :ple_val, own)
+    qry = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_qry, (T, HC * NE), own), res, NE,
+                              _q4x_dev_f32(dm, p * "ple_norm_query.weight"), cfg.eps)
     gate, gated = _q4x_dev_ple_gate(key, qry, val, NE, HC)
-    nrm = _q4x_dev_group_rms(gated, NE, _q4x_dev_f32(dm, p * "ple_norm_conv.weight"), cfg.eps)
+    nrm = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_nrm, (T, HC * NE), own), gated, NE,
+                              _q4x_dev_f32(dm, p * "ple_norm_conv.weight"), cfg.eps)
     k = cfg.ple_kernel
     dil = fc == 2 ? 1 : cfg.ple_ngram
     H = (k - 1) * cfg.ple_ngram
-    hist = get!(() -> Lava.LavaArray{Float32}(zeros(Float32, H, HC * NE)), st.ple_conv, il)
-    conv, newh = _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil)
+    old_hist = get(st.ple_conv, il, nothing)
+    hist = old_hist === nothing ? (st.ple_conv[il] = Lava.LavaArray{Float32}(zeros(Float32, H, HC * NE))) : old_hist
+    conv_raw = _q4x_buf(dm, :ple_conv, (T, HC * NE), own)
+    _, newh = _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil; y=conv_raw)
     st.ple_conv[il] = newh
-    conv .= conv ./ (1.0f0 .+ exp.(-conv))
+    old_hist === nothing || Lava.unsafe_free!(old_hist)
     out = Lava.LavaArray{Float32}(undef, T, HC * NE)
-    out .= res .+ gated .+ conv
-    _q4x_dtap!(taps, "ple_gate-$il", gate)
-    _q4x_dtap!(taps, "ple_gated_value-$il", gated)
-    _q4x_dtap!(taps, "ple_conv_out-$il", conv)
+    conv_tap = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, HC * NE) : conv_raw
+    _q4x_run!(_q4x_ple_out_kernel!, out, length(out), out, conv_tap, res, gated, conv_raw, taps !== nothing)
+    if taps !== nothing
+        _q4x_dtap!(taps, "ple_gate-$il", gate)
+        _q4x_dtap!(taps, "ple_gated_value-$il", gated)
+        _q4x_dtap!(taps, "ple_conv_out-$il", conv_tap)
+    elseif own
+        Lava.unsafe_free!(gate)
+        Lava.unsafe_free!(gated)
+    end
     return out
 end
 
@@ -569,42 +837,57 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     p = "blk.$il."
     T = size(x, 1)
     nk, dk, nv, dv = cfg.ssm_nk, cfg.ssm_dk, cfg.ssm_nv, cfg.ssm_dv
+    own = taps === nothing
     if haskey(dm.cpu.index, p * "attn_qkv_gate.weight")
-        qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight")
-        qkv, z = _q4x_dev_col_split(qg, 2 * nk * dk + nv * dv)
+        qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight", :gdn_qg, own)
+        nqkv = 2 * nk * dk + nv * dv
+        qkv = _q4x_buf(dm, :gdn_qkv, (T, nqkv), own)
+        z = _q4x_buf(dm, :gdn_z, (T, size(qg, 2) - nqkv), own)
+        _q4x_run!(_q4x_col_split_kernel!, qg, T * size(qg, 2), qkv, z, qg, nqkv, T)
     else
-        qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight")
-        z = _q4x_dmm(dm, x, p * "attn_gate.weight")
+        qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight", :gdn_qkv, own)
+        z = _q4x_dmm(dm, x, p * "attn_gate.weight", :gdn_z, own)
     end
     if haskey(dm.cpu.index, p * "ssm_beta_alpha.weight")
-        ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight")
-        beta, alpha = _q4x_dev_col_split(ba, nv)
+        ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight", :gdn_ba, own)
+        beta = _q4x_buf(dm, :gdn_beta, (T, nv), own)
+        sp = _q4x_buf(dm, :gdn_sp, (T, nv), own)
+        g = _q4x_buf(dm, :gdn_g, (T, nv), own)
+        _q4x_run!(
+            _q4x_gdn_ba_gate_kernel!, ba, T * nv, sp, g, beta, ba,
+            _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"), nv, T,
+        )
+        alpha = taps !== nothing ? begin
+            _, a = _q4x_dev_col_split(ba, nv)
+            a
+        end : nothing
     else
-        beta = _q4x_dmm(dm, x, p * "ssm_beta.weight")
-        alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight")
+        beta = _q4x_dmm(dm, x, p * "ssm_beta.weight", :gdn_beta, own)
+        beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
+        alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight", :gdn_alpha, own)
+        sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
     end
-    beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
-    sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
     k = cfg.conv_kernel
     C = size(qkv, 2)
-    hist = get!(() -> Lava.LavaArray{Float32}(zeros(Float32, k - 1, C)), st.conv, il)
-    craw, newh = _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1)
+    old_hist = get(st.conv, il, nothing)
+    hist = old_hist === nothing ? (st.conv[il] = Lava.LavaArray{Float32}(zeros(Float32, k - 1, C))) : old_hist
+    craw = _q4x_buf(dm, :gdn_craw, (T, C), own)
+    _, newh = _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw)
     st.conv[il] = newh
-    c = Lava.LavaArray{Float32}(undef, T, C)
-    c .= craw ./ (1.0f0 .+ exp.(-craw))
-    nq = nk * dk
-    qd = Lava.LavaArray{Float32}(undef, T, nk, dk)
-    kd = Lava.LavaArray{Float32}(undef, T, nk, dk)
-    vd = Lava.LavaArray{Float32}(undef, T, nv, dv)
-    _q4x_run!(_q4x_qkv_split_kernel!, c, T * C, qd, kd, vd, c, T, nk, dk, nv, dv)
+    old_hist === nothing || Lava.unsafe_free!(old_hist)
+    c = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, C) : craw
+    qd = _q4x_buf(dm, :gdn_qd, (T, nk, dk), own)
+    kd = _q4x_buf(dm, :gdn_kd, (T, nk, dk), own)
+    vd = _q4x_buf(dm, :gdn_vd, (T, nv, dv), own)
+    _q4x_run!(_q4x_qkv_silu_split_kernel!, craw, T * C, qd, kd, vd, c, craw, taps !== nothing, T, nk, dk, nv, dv)
     state = get!(() -> Lava.LavaArray{Float32}(zeros(Float32, nv, dk, dv)), st.ssm, il)
-    core = Lava.LavaArray{Float32}(undef, T, nv, dv)
+    core = _q4x_buf(dm, :gdn_core, (T, nv, dv), own)
     _lava_gdn_reference!(core, qd, kd, vd, g, beta, state; l2norm=true, v_head_tiled=true)
-    merged = Lava.LavaArray{Float32}(undef, T, nv * dv)
+    merged = _q4x_buf(dm, :gdn_merged, (T, nv * dv), own)
     gnorm = _lava_gdn_gnorm_kernel!(KA.get_backend(core))
     gnorm(merged, core, z, _q4x_dev_f32(dm, p * "ssm_norm.weight"), nv, dv,
         Float32(cfg.eps), fc != 1; ndrange=T * nv * _LH_RED_LANES, workgroupsize=(_LH_RED_LANES,))
-    out = _q4x_dmm(dm, merged, p * "ssm_out.weight")
+    out = _q4x_dmm(dm, merged, p * "ssm_out.weight", :blk_out, own)
     if taps !== nothing
         _q4x_dtap!(taps, "linear_attn_qkv_mixed-$il", qkv)
         _q4x_dtap!(taps, "z-$il", z)
@@ -626,26 +909,33 @@ function _q4x_dev_attn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps
     p = "blk.$il."
     T = size(x, 1)
     NH, NKV, HD = cfg.n_head, cfg.n_head_kv, cfg.head_dim
-    qf = _q4x_dmm(dm, x, p * "attn_q.weight")
-    qraw = Lava.LavaArray{Float32}(undef, T, NH * HD)
-    gt = Lava.LavaArray{Float32}(undef, T, NH * HD)
+    own = taps === nothing
+    qf = _q4x_dmm(dm, x, p * "attn_q.weight", :attn_qf, own)
+    qraw = _q4x_buf(dm, :attn_qraw, (T, NH * HD), own)
+    gt = _q4x_buf(dm, :attn_gt, (T, NH * HD), own)
     _q4x_run!(_q4x_qgate_split_kernel!, qraw, T * NH * HD, qraw, gt, qf, HD, T)
-    q = _q4x_dev_group_rms(qraw, HD, _q4x_dev_f32(dm, p * "attn_q_norm.weight"), cfg.eps)
-    k = _q4x_dev_group_rms(_q4x_dmm(dm, x, p * "attn_k.weight"), HD,
-        _q4x_dev_f32(dm, p * "attn_k_norm.weight"), cfg.eps)
-    v = _q4x_dmm(dm, x, p * "attn_v.weight")
+    q = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_q, (T, NH * HD), own), qraw, HD,
+                            _q4x_dev_f32(dm, p * "attn_q_norm.weight"), cfg.eps)
+    kraw = _q4x_dmm(dm, x, p * "attn_k.weight", :attn_kraw, own)
+    k = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_k, (T, NKV * HD), own), kraw, HD,
+                            _q4x_dev_f32(dm, p * "attn_k_norm.weight"), cfg.eps)
+    v = _q4x_dmm(dm, x, p * "attn_v.weight", :attn_v, own)
     _q4x_dtap!(taps, "Qcur_normed-$il", q)
     _q4x_dtap!(taps, "Kcur_normed-$il", k)
     _q4x_dtap!(taps, "Vcur-$il", v)
     p0 = st.pos
     _q4x_dev_rope!(dm, q, NH, p0)
     _q4x_dev_rope!(dm, k, NKV, p0)
-    K = st.k[il] = _q4x_cat(get(st.k, il, nothing), k)
-    V = st.v[il] = _q4x_cat(get(st.v, il, nothing), v)
-    o = _q4x_dev_attn_core(q, K, V, p0, NH, NKV, HD)
-    og = Lava.LavaArray{Float32}(undef, T, NH * HD)
-    og .= o .* (1.0f0 ./ (1.0f0 .+ exp.(-gt)))
-    out = _q4x_dmm(dm, og, p * "attn_output.weight")
+    old_k = get(st.k, il, nothing)
+    old_v = get(st.v, il, nothing)
+    K = st.k[il] = _q4x_cat(old_k, k)
+    V = st.v[il] = _q4x_cat(old_v, v)
+    old_k === nothing || Lava.unsafe_free!(old_k)
+    old_v === nothing || Lava.unsafe_free!(old_v)
+    o = _q4x_dev_attn_core!(_q4x_buf(dm, :attn_o, (T, NH * HD), own), q, K, V, p0, NH, NKV, HD)
+    og = _q4x_buf(dm, :attn_og, (T, NH * HD), own)
+    _q4x_run!(_q4x_attn_outgate_kernel!, og, length(og), og, o, gt)
+    out = _q4x_dmm(dm, og, p * "attn_output.weight", :blk_out, own)
     _q4x_dtap!(taps, "Qcur-$il", q)
     _q4x_dtap!(taps, "Kcur-$il", k)
     _q4x_dtap!(taps, "attn_pregate-$il", o)
@@ -654,41 +944,80 @@ function _q4x_dev_attn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps
     return out
 end
 
-# Routed experts run on the host (the router logits are recomputed on the
-# host from the downloaded input); the shared expert runs on the device.
+_q4x_lhot_enabled() = !env_disabled(:hot_experts) && env_tune(:lava_hot_experts, true)
+
+# Routed experts run via GPU hot-expert cache for T <= hot_max_t (with CPU
+# miss fallback overlapped with shared-expert execution); larger prefills or
+# ineligible layers overlap GPU shared expert with host MoE.
 function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     cfg = dm.cpu.cfg
     m = dm.cpu
     p = "blk.$il."
     T, NE = size(x)
+    own = taps === nothing
     router = Gesso.Inference._q4x_w(m, p * "ffn_gate_inp.weight")
     xh = Array(x)
     ge = Gesso.Inference._q4x_w(m, p * "ffn_gate_exps.weight")
     ue = Gesso.Inference._q4x_w(m, p * "ffn_up_exps.weight")
     de = Gesso.Inference._q4x_w(m, p * "ffn_down_exps.weight")
-    # Decode only: prefill keeps the all-host route, since a prompt's picks
-    # spread over every row and the pool would refill more than it hits.
-    if _lhot_wants(xh, ge, ue, de, cfg.n_layer)
-        moe = Lava.LavaArray{Float32}(undef, T, NE)
-        _lhot_moe_decode!(moe, x, xh, router, ge, ue, de, cfg.n_used)
+
+    gs_w = _q4x_dev(dm, p * "ffn_gate_shexp.weight")
+    us_w = _q4x_dev(dm, p * "ffn_up_shexp.weight")
+    ds_w = _q4x_dev(dm, p * "ffn_down_shexp.weight")
+    sg_w = _q4x_dev_row(dm, p * "ffn_gate_inp_shexp.weight")
+    ff_sh = size(gs_w, 1)
+    gs = _q4x_buf(dm, :ffn_gs, (T, ff_sh), own)
+    us = _q4x_buf(dm, :ffn_us, (T, ff_sh), own)
+    act = _q4x_buf(dm, :ffn_act, (T, ff_sh), own)
+    sh = _q4x_buf(dm, :ffn_sh, (T, NE), own)
+    sg = _q4x_buf(dm, :ffn_sg, (T, 1), own)
+    run_shexp() = begin
+        _q4x_gemm!(gs, x, gs_w)
+        _q4x_gemm!(us, x, us_w)
+        _q4x_run!(_q4x_swiglu_kernel!, act, length(act), act, gs, us)
+        _q4x_gemm!(sh, act, ds_w)
+        _q4x_gemm!(sg, x, sg_w)
+    end
+
+    moe_hits = _q4x_buf(dm, :ffn_moe_hits, (T, NE), own)
+    moe_miss = _q4x_buf(dm, :ffn_moe_miss, (T, NE), own)
+    _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
+    use_hot = _q4x_lhot_enabled() && _lhot_wants_window(xh, ge, ue, de, dm.hot_layers)
+    has_hits = false
+    has_miss = false
+    if use_hot
+        has_hits, has_miss = _lhot_moe_window!(
+            moe_hits, moe_miss, x, xh, router, ge, ue, de, cfg.n_used;
+            overlap=run_shexp,
+        )
     else
+        _q4x_lhot_enabled() && T > _lhot_max_tokens() && _lhot_suspend!()
+        run_shexp()
+        Lava.submit!(KALava().dispatch_bq)
         moe_h = zeros(Float32, T, NE)
         Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, cfg.n_used)
-        moe = Lava.LavaArray{Float32}(moe_h)
+        _lava_host_hold!()
+        GC.@preserve moe_h Lava.copy_buffer!(
+            :upload, moe_miss.buf[], Ptr{UInt8}(pointer(moe_h)), T * NE * 4;
+            offset=moe_miss.offset,
+        )
+        has_miss = true
     end
-    _lava_host_hold!()
-    gs = _q4x_dmm(dm, x, p * "ffn_gate_shexp.weight")
-    us = _q4x_dmm(dm, x, p * "ffn_up_shexp.weight")
-    act = Lava.LavaArray{Float32}(undef, size(gs)...)
-    act .= (gs ./ (1.0f0 .+ exp.(-gs))) .* us
-    sh = _q4x_dmm(dm, act, p * "ffn_down_shexp.weight")
-    sg = _q4x_gemm(x, _q4x_dev_row(dm, p * "ffn_gate_inp_shexp.weight"))
-    shg = Lava.LavaArray{Float32}(undef, T, NE)
-    out = Lava.LavaArray{Float32}(undef, T, NE)
-    _q4x_run!(_q4x_shgate_kernel!, out, T * NE, shg, out, moe, sh, sg, T)
+    shg = _q4x_buf(dm, :ffn_shg, (T, NE), own)
+    out = _q4x_buf(dm, :blk_out, (T, NE), own)
+    _q4x_run!(_q4x_shgate_fused_kernel!, out, T * NE, shg, out, moe_hits, moe_miss, has_hits, has_miss, sh, sg, T)
     if taps !== nothing
         _q4x_dtap!(taps, "ffn_moe_logits-$il", _q4x_dmm(dm, x, p * "ffn_gate_inp.weight"))
-        _q4x_dtap!(taps, "ffn_moe_out-$il", moe)
+        moe_tap = if has_hits && has_miss
+            Array(moe_hits) .+ Array(moe_miss)
+        elseif has_hits
+            Array(moe_hits)
+        elseif has_miss
+            Array(moe_miss)
+        else
+            zeros(Float32, T, NE)
+        end
+        taps["ffn_moe_out-$il"] = moe_tap
         _q4x_dtap!(taps, "ffn_shexp-$il", sh)
         _q4x_dtap!(taps, "shared_expert_gate-$il", sg)
         _q4x_dtap!(taps, "ffn_shexp_gated-$il", shg)
@@ -723,19 +1052,28 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
     res = Lava.LavaArray{Float32}(repeat(e, 1, cfg.n_hc))
     pemb = isempty(cfg.ple_layers) ? nothing :
         Lava.LavaArray{Float32}(Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks))
+    fc_hc = fc == 3 || fc == 4 ? fc : 0
+    own = taps === nothing
     for il in 0:(n_layers-1)
-        il in cfg.ple_layers && (res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc))
-        cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_attn")
+        if il in cfg.ple_layers
+            old_res = res
+            res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc)
+            own && Lava.unsafe_free!(old_res)
+        end
+        cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_attn"; own=own)
         _q4x_dtap!(taps, "hc_mixed-$il", cur)
         cur = cfg.attn_layer[il+1] ? _q4x_dev_attn(dm, st, il, cur, taps) :
             _q4x_dev_gdn(dm, st, il, cur, taps, fc)
-        res = _q4x_dev_hc_combine(cfg, res, cur, inj, fc == 3 || fc == 4 ? fc : 0)
+        res = own ? _q4x_dev_hc_combine!(res, cfg, res, cur, inj, fc_hc) :
+            _q4x_dev_hc_combine(cfg, res, cur, inj, fc_hc)
         _q4x_dtap!(taps, "hc_combine-$il", res)
-        cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_ffn")
+        cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_ffn"; own=own)
         cur = _q4x_dev_ffn(dm, il, cur, taps)
-        res = _q4x_dev_hc_combine(cfg, res, cur, inj, fc == 3 || fc == 4 ? fc : 0)
+        res = own ? _q4x_dev_hc_combine!(res, cfg, res, cur, inj, fc_hc) :
+            _q4x_dev_hc_combine(cfg, res, cur, inj, fc_hc)
         _q4x_dtap!(taps, "l_last-$il", res)
     end
+    own && pemb !== nothing && Lava.unsafe_free!(pemb)
     st.pos += T
     return res
 end
@@ -746,9 +1084,12 @@ end
 Logits for the last row of the device residual.
 """
 function Gesso.Inference.qwen4exp_logits(dm::LavaQwen4exp, res::Lava.LavaArray; taps=nothing)
-    last = Lava.LavaArray{Float32}(Array(res)[end:end, :])
-    h, _ = _q4x_dev_hc_mix(dm, last, "output_hc"; inject=false)
-    logits = _q4x_dmm(dm, h, "output.weight")
+    T, F = size(res)
+    own = taps === nothing
+    last = _q4x_buf(dm, :logits_last, (1, F), own)
+    _q4x_run!(_q4x_last_row_kernel!, res, F, last, res, T)
+    h, _ = _q4x_dev_hc_mix(dm, last, "output_hc"; inject=false, own=own)
+    logits = _q4x_dmm(dm, h, "output.weight", :logits_out, own)
     _q4x_dtap!(taps, "result_norm", h)
     _q4x_dtap!(taps, "result_output", logits)
     return vec(Array(logits))

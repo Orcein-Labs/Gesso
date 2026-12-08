@@ -507,4 +507,43 @@ else
             @test maximum(abs, decode(xrow) .- r) > _hot_tol(r)
         end
     end
+
+    @testset "windowed pool: mixed hits and misses across T = 1, 2, 8, 12" begin
+        rngw = MersenneTwister(20261208)
+        _hot_with(6) do
+            layer = _HOT_EXT._lhot_layer!(gate, up, down, 0)
+            @test layer.nslots == 4
+            for s in 1:4
+                _HOT_EXT._lhot_fill!(layer, s, s)
+                layer.slot_of[s] = s
+                layer.expert_in[s] = s
+            end
+            layer.free = Int[]
+            for T in (1, 2, 8, 12)
+                xh = randn(rngw, Float32, T, _HOT_H) .* 0.1f0
+                x = Lava.LavaArray{Float32}(xh)
+                hg = Lava.LavaArray{Float32}(zeros(Float32, T, _HOT_H))
+                mg = Lava.LavaArray{Float32}(zeros(Float32, T, _HOT_H))
+                hh, hm = _HOT_EXT._lhot_moe_window!(hg, mg, x, xh, R, gate, up, down, _HOT_NUSED)
+                Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                got = (hh ? Array(hg) : zeros(Float32, T, _HOT_H)) .+ (hm ? Array(mg) : zeros(Float32, T, _HOT_H))
+                ref = zeros(Float32, T, _HOT_H)
+                _HOT_INF._q4x_moe!(ref, xh, R, gate, up, down, _HOT_NUSED)
+                @test maximum(abs, Float64.(got) .- Float64.(ref)) <= _hot_tol(Float64.(ref))
+            end
+
+            # Negative control: corrupting resident slot mapping breaks windowed output.
+            xh = randn(rngw, Float32, 4, _HOT_H) .* 0.1f0
+            ref = zeros(Float32, 4, _HOT_H)
+            _HOT_INF._q4x_moe!(ref, xh, R, gate, up, down, _HOT_NUSED)
+            layer.slot_of[1], layer.slot_of[2] = layer.slot_of[2], layer.slot_of[1]
+            x = Lava.LavaArray{Float32}(xh)
+            hg = Lava.LavaArray{Float32}(zeros(Float32, 4, _HOT_H))
+            mg = Lava.LavaArray{Float32}(zeros(Float32, 4, _HOT_H))
+            hh, hm = _HOT_EXT._lhot_moe_window!(hg, mg, x, xh, R, gate, up, down, _HOT_NUSED)
+            Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+            bad = (hh ? Array(hg) : zeros(Float32, 4, _HOT_H)) .+ (hm ? Array(mg) : zeros(Float32, 4, _HOT_H))
+            @test maximum(abs, Float64.(bad) .- Float64.(ref)) > _hot_tol(Float64.(ref))
+        end
+    end
 end

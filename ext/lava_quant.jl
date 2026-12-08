@@ -530,6 +530,160 @@ end
     end
 end
 
+# Compile-time tuple helpers for multi-token kernels: pure functional updates
+# over NTuple{B,Float32} avoid closure captures (Core.Box) and dynamic indexing
+# that KernelAbstractions/GPUCompiler rejects in GPU IR.
+@inline _lq_tzero(::Val{1}) = (0.0f0,)
+@inline _lq_tzero(::Val{2}) = (0.0f0, 0.0f0)
+@inline _lq_tzero(::Val{4}) = (0.0f0, 0.0f0, 0.0f0, 0.0f0)
+@inline _lq_tzero(::Val{8}) = (0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0)
+
+@inline _lq_tfma(a::NTuple{1,Float32}, w::Float32, X, xb::Int) =
+    (a[1] + w * X[xb+1],)
+@inline _lq_tfma(a::NTuple{2,Float32}, w::Float32, X, xb::Int) =
+    (a[1] + w * X[xb+1], a[2] + w * X[xb+2])
+@inline _lq_tfma(a::NTuple{4,Float32}, w::Float32, X, xb::Int) = (
+    a[1] + w * X[xb+1], a[2] + w * X[xb+2],
+    a[3] + w * X[xb+3], a[4] + w * X[xb+4],
+)
+@inline _lq_tfma(a::NTuple{8,Float32}, w::Float32, X, xb::Int) = (
+    a[1] + w * X[xb+1], a[2] + w * X[xb+2], a[3] + w * X[xb+3], a[4] + w * X[xb+4],
+    a[5] + w * X[xb+5], a[6] + w * X[xb+6], a[7] + w * X[xb+7], a[8] + w * X[xb+8],
+)
+
+@inline _lq_tq8_fma(a::NTuple{1,Float32}, u0::Float32, u1::Float32, u2::Float32, u3::Float32, X, e0::Int, ntok::Int) =
+    (a[1] + (u0 * X[e0+1] + u1 * X[e0+ntok+1] + u2 * X[e0+2*ntok+1] + u3 * X[e0+3*ntok+1]),)
+@inline _lq_tq8_fma(a::NTuple{2,Float32}, u0::Float32, u1::Float32, u2::Float32, u3::Float32, X, e0::Int, ntok::Int) = (
+    a[1] + (u0 * X[e0+1] + u1 * X[e0+ntok+1] + u2 * X[e0+2*ntok+1] + u3 * X[e0+3*ntok+1]),
+    a[2] + (u0 * X[e0+2] + u1 * X[e0+ntok+2] + u2 * X[e0+2*ntok+2] + u3 * X[e0+3*ntok+2]),
+)
+@inline _lq_tq8_fma(a::NTuple{4,Float32}, u0::Float32, u1::Float32, u2::Float32, u3::Float32, X, e0::Int, ntok::Int) = (
+    a[1] + (u0 * X[e0+1] + u1 * X[e0+ntok+1] + u2 * X[e0+2*ntok+1] + u3 * X[e0+3*ntok+1]),
+    a[2] + (u0 * X[e0+2] + u1 * X[e0+ntok+2] + u2 * X[e0+2*ntok+2] + u3 * X[e0+3*ntok+2]),
+    a[3] + (u0 * X[e0+3] + u1 * X[e0+ntok+3] + u2 * X[e0+2*ntok+3] + u3 * X[e0+3*ntok+3]),
+    a[4] + (u0 * X[e0+4] + u1 * X[e0+ntok+4] + u2 * X[e0+2*ntok+4] + u3 * X[e0+3*ntok+4]),
+)
+@inline _lq_tq8_fma(a::NTuple{8,Float32}, u0::Float32, u1::Float32, u2::Float32, u3::Float32, X, e0::Int, ntok::Int) = (
+    a[1] + (u0 * X[e0+1] + u1 * X[e0+ntok+1] + u2 * X[e0+2*ntok+1] + u3 * X[e0+3*ntok+1]),
+    a[2] + (u0 * X[e0+2] + u1 * X[e0+ntok+2] + u2 * X[e0+2*ntok+2] + u3 * X[e0+3*ntok+2]),
+    a[3] + (u0 * X[e0+3] + u1 * X[e0+ntok+3] + u2 * X[e0+2*ntok+3] + u3 * X[e0+3*ntok+3]),
+    a[4] + (u0 * X[e0+4] + u1 * X[e0+ntok+4] + u2 * X[e0+2*ntok+4] + u3 * X[e0+3*ntok+4]),
+    a[5] + (u0 * X[e0+5] + u1 * X[e0+ntok+5] + u2 * X[e0+2*ntok+5] + u3 * X[e0+3*ntok+5]),
+    a[6] + (u0 * X[e0+6] + u1 * X[e0+ntok+6] + u2 * X[e0+2*ntok+6] + u3 * X[e0+3*ntok+6]),
+    a[7] + (u0 * X[e0+7] + u1 * X[e0+ntok+7] + u2 * X[e0+2*ntok+7] + u3 * X[e0+3*ntok+7]),
+    a[8] + (u0 * X[e0+8] + u1 * X[e0+ntok+8] + u2 * X[e0+2*ntok+8] + u3 * X[e0+3*ntok+8]),
+)
+
+@inline function _lq_tsg_part!(part, sgid::Int, lane0::Bool, a::NTuple{1,Float32})
+    r1 = Lava.subgroup_add(a[1])
+    lane0 && (part[sgid+1] = r1)
+    return nothing
+end
+@inline function _lq_tsg_part!(part, sgid::Int, lane0::Bool, a::NTuple{2,Float32})
+    r1 = Lava.subgroup_add(a[1]); lane0 && (part[sgid+1] = r1)
+    r2 = Lava.subgroup_add(a[2]); lane0 && (part[_LQ_LANES+sgid+1] = r2)
+    return nothing
+end
+@inline function _lq_tsg_part!(part, sgid::Int, lane0::Bool, a::NTuple{4,Float32})
+    r1 = Lava.subgroup_add(a[1]); lane0 && (part[sgid+1] = r1)
+    r2 = Lava.subgroup_add(a[2]); lane0 && (part[_LQ_LANES+sgid+1] = r2)
+    r3 = Lava.subgroup_add(a[3]); lane0 && (part[2*_LQ_LANES+sgid+1] = r3)
+    r4 = Lava.subgroup_add(a[4]); lane0 && (part[3*_LQ_LANES+sgid+1] = r4)
+    return nothing
+end
+@inline function _lq_tsg_part!(part, sgid::Int, lane0::Bool, a::NTuple{8,Float32})
+    r1 = Lava.subgroup_add(a[1]); lane0 && (part[sgid+1] = r1)
+    r2 = Lava.subgroup_add(a[2]); lane0 && (part[_LQ_LANES+sgid+1] = r2)
+    r3 = Lava.subgroup_add(a[3]); lane0 && (part[2*_LQ_LANES+sgid+1] = r3)
+    r4 = Lava.subgroup_add(a[4]); lane0 && (part[3*_LQ_LANES+sgid+1] = r4)
+    r5 = Lava.subgroup_add(a[5]); lane0 && (part[4*_LQ_LANES+sgid+1] = r5)
+    r6 = Lava.subgroup_add(a[6]); lane0 && (part[5*_LQ_LANES+sgid+1] = r6)
+    r7 = Lava.subgroup_add(a[7]); lane0 && (part[6*_LQ_LANES+sgid+1] = r7)
+    r8 = Lava.subgroup_add(a[8]); lane0 && (part[7*_LQ_LANES+sgid+1] = r8)
+    return nothing
+end
+
+@inline function _lq8_tsg_store!(Y, idx0::Int, lane::Int, a0::NTuple{1,Float32}, a1::NTuple{1,Float32})
+    r1 = Lava.subgroup_add(a0[1] + a1[1]); lane == 0 && (Y[idx0+1] = r1)
+    return nothing
+end
+@inline function _lq8_tsg_store!(Y, idx0::Int, lane::Int, a0::NTuple{2,Float32}, a1::NTuple{2,Float32})
+    r1 = Lava.subgroup_add(a0[1] + a1[1]); lane == 0 && (Y[idx0+1] = r1)
+    r2 = Lava.subgroup_add(a0[2] + a1[2]); lane == 0 && (Y[idx0+2] = r2)
+    return nothing
+end
+@inline function _lq8_tsg_store!(Y, idx0::Int, lane::Int, a0::NTuple{4,Float32}, a1::NTuple{4,Float32})
+    r1 = Lava.subgroup_add(a0[1] + a1[1]); lane == 0 && (Y[idx0+1] = r1)
+    r2 = Lava.subgroup_add(a0[2] + a1[2]); lane == 0 && (Y[idx0+2] = r2)
+    r3 = Lava.subgroup_add(a0[3] + a1[3]); lane == 0 && (Y[idx0+3] = r3)
+    r4 = Lava.subgroup_add(a0[4] + a1[4]); lane == 0 && (Y[idx0+4] = r4)
+    return nothing
+end
+@inline function _lq8_tsg_store!(Y, idx0::Int, lane::Int, a0::NTuple{8,Float32}, a1::NTuple{8,Float32})
+    r1 = Lava.subgroup_add(a0[1] + a1[1]); lane == 0 && (Y[idx0+1] = r1)
+    r2 = Lava.subgroup_add(a0[2] + a1[2]); lane == 0 && (Y[idx0+2] = r2)
+    r3 = Lava.subgroup_add(a0[3] + a1[3]); lane == 0 && (Y[idx0+3] = r3)
+    r4 = Lava.subgroup_add(a0[4] + a1[4]); lane == 0 && (Y[idx0+4] = r4)
+    r5 = Lava.subgroup_add(a0[5] + a1[5]); lane == 0 && (Y[idx0+5] = r5)
+    r6 = Lava.subgroup_add(a0[6] + a1[6]); lane == 0 && (Y[idx0+6] = r6)
+    r7 = Lava.subgroup_add(a0[7] + a1[7]); lane == 0 && (Y[idx0+7] = r7)
+    r8 = Lava.subgroup_add(a0[8] + a1[8]); lane == 0 && (Y[idx0+8] = r8)
+    return nothing
+end
+
+# Multi-token tiled quantized GEMV: reads and dequantizes each weight element
+# once per tile of B tokens (B = 1, 2, 4, 8), eliminating the B-fold redundant
+# VRAM traffic of looping `for t in 1:ntok` around `_lq_elem` on W(2..16).
+@kernel cpu=false function _lq_gemv_tile_kernel!(
+    Y,
+    W,
+    X,
+    kv,
+    g2,
+    g3,
+    ks,
+    kind::Int,
+    base::Int,
+    ntok::Int,
+    t0::Int,
+    ne0::Int,
+    row_bytes::Int,
+    alpha::Float32,
+    beta::Float32,
+    ::Val{B},
+) where {B}
+    tl = @index(Local, Linear)
+    r = @index(Group, Linear)
+    part = @localmem Float32 (8 * _LQ_LANES,)
+    sgs = Lava.subgroup_size()
+    sgid = (tl - 1) ÷ sgs
+    nsg = _LQ_LANES ÷ sgs
+    lane0 = Lava.subgroup_lane() == 0
+    rowoff = base + (r - 1) * row_bytes
+    accs = _lq_tzero(Val(B))
+    e = tl - 1
+    while e < ne0
+        w = _lq_elem(kind, W, kv, g2, g3, ks, rowoff, e)
+        xbase = e * ntok + t0 - 1
+        accs = _lq_tfma(accs, w, X, xbase)
+        e += _LQ_LANES
+    end
+    _lq_tsg_part!(part, sgid, lane0, accs)
+    @synchronize
+    if tl == 1
+        idx0 = (r - 1) * ntok + t0 - 1
+        for j in 1:B
+            s = 0.0f0
+            off = (j - 1) * _LQ_LANES
+            for i in 1:nsg
+                s += part[off+i]
+            end
+            idx = idx0 + j
+            Y[idx] = beta == 0.0f0 ? alpha * s : alpha * s + beta * Y[idx]
+        end
+    end
+end
+
 # --- Q8_0 repacked -------------------------------------------------------------
 # A Q8_0 block is a 2-byte f16 scale and 32 int8 values, 34 bytes, so the values
 # never sit on a 4-byte boundary and the byte-wise kernel reads them one byte at
@@ -618,6 +772,63 @@ const _LQ8_ROWS = 4
                     Y[(r-1)*ntok+t] = red
                 end
             end
+        end
+        rr += nsg
+    end
+end
+
+@kernel cpu=false function _lq8_gemv_tile_kernel!(
+    Y, QS, D, X, ntok::Int, t0::Int, ne0::Int, nrows::Int, ::Val{B}
+) where {B}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    nsg = _LQ8_LANES ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    nw = ne0 >> 2
+    rr = sgid
+    while rr < _LQ8_ROWS
+        r = (g - 1) * _LQ8_ROWS + rr + 1
+        if r <= nrows
+            qoff = (r - 1) * nw
+            doff = (r - 1) * (ne0 >> 5)
+            a0 = _lq_tzero(Val(B))
+            a1 = _lq_tzero(Val(B))
+            w = lane
+            while w + sgs < nw
+                w1 = w + sgs
+                q0 = QS[qoff+w+1]
+                d0 = D[doff+(w>>3)+1]
+                u0 = d0 * _lq8_i8(q0, 0)
+                u1 = d0 * _lq8_i8(q0, 1)
+                u2 = d0 * _lq8_i8(q0, 2)
+                u3 = d0 * _lq8_i8(q0, 3)
+                e0 = 4 * w * ntok + t0 - 1
+                a0 = _lq_tq8_fma(a0, u0, u1, u2, u3, X, e0, ntok)
+
+                q1 = QS[qoff+w1+1]
+                d1 = D[doff+(w1>>3)+1]
+                v0 = d1 * _lq8_i8(q1, 0)
+                v1 = d1 * _lq8_i8(q1, 1)
+                v2 = d1 * _lq8_i8(q1, 2)
+                v3 = d1 * _lq8_i8(q1, 3)
+                e1 = 4 * w1 * ntok + t0 - 1
+                a1 = _lq_tq8_fma(a1, v0, v1, v2, v3, X, e1, ntok)
+                w += 2 * sgs
+            end
+            if w < nw
+                q0 = QS[qoff+w+1]
+                d0 = D[doff+(w>>3)+1]
+                u0 = d0 * _lq8_i8(q0, 0)
+                u1 = d0 * _lq8_i8(q0, 1)
+                u2 = d0 * _lq8_i8(q0, 2)
+                u3 = d0 * _lq8_i8(q0, 3)
+                e0 = 4 * w * ntok + t0 - 1
+                a0 = _lq_tq8_fma(a0, u0, u1, u2, u3, X, e0, ntok)
+            end
+            idx0 = (r - 1) * ntok + t0 - 1
+            _lq8_tsg_store!(Y, idx0, lane, a0, a1)
         end
         rr += nsg
     end
@@ -735,33 +946,95 @@ function _lq_matmul!(Y, X, q::LavaDenseQuant)
     return _lq_gemv!(Y, X, q)
 end
 
-_lq_gemv!(Y, X, q::LavaBlockQuant) = _lq_launch!(
-    Y,
-    X,
-    q.data,
-    0,
-    q.kind,
-    size(X, 1),
-    q.ne0,
-    q.nrows,
-    q.row_bytes,
-    1.0f0,
-    0.0f0,
-)
+# Direct F32-activation quantized matmul for qwen4exp (skips un-admitted Float64
+# CPU-order kernels unless GESSO_LAVA_CPU_ORDER_QUANT=1 was explicitly requested).
+function _lq_matmul_fast!(Y, X, q::LavaDenseQuant)
+    ntok = size(X, 1)
+    size(X, 2) == q.ne0 || throw(
+        DimensionMismatch(
+            "lava quant GEMV: x has $(size(X, 2)) columns, weight has $(q.ne0)",
+        ),
+    )
+    size(Y) == (ntok, q.nrows) || throw(
+        DimensionMismatch("lava quant GEMV: dst is $(size(Y)), want $((ntok, q.nrows))"),
+    )
+    if ntok > 0 && get(ENV, "GESSO_LAVA_CPU_ORDER_QUANT", "") == "1"
+        return _lq_matmul!(Y, X, q)
+    end
+    ntok >= _lq_gemm_min() && return _lq_gemm_prefill!(Y, X, q)
+    return _lq_gemv!(Y, X, q)
+end
+
+function _lq_launch_tile!(Y, X, W, base::Int, kind::Int, ntok::Int, t0::Int, ne0::Int,
+                          nrows::Int, row_bytes::Int, alpha::Float32, beta::Float32, v::Val)
+    tb = _lq_tables()
+    kern = _lq_gemv_tile_kernel!(Lava.KernelAbstractions.get_backend(X))
+    kern(
+        Y, W, X, tb.kv, tb.g2, tb.g3, tb.ks,
+        kind, base, ntok, t0, ne0, row_bytes, alpha, beta, v;
+        ndrange=_LQ_LANES * nrows,
+        workgroupsize=(_LQ_LANES,),
+    )
+    return Y
+end
+
+function _lq_gemv!(Y, X, q::LavaBlockQuant)
+    ntok = size(X, 1)
+    ntok <= 1 && return _lq_launch!(
+        Y, X, q.data, 0, q.kind, ntok, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0,
+    )
+    t0 = 1
+    while t0 <= ntok
+        rem = ntok - t0 + 1
+        if rem >= 8
+            _lq_launch_tile!(Y, X, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(8))
+            t0 += 8
+        elseif rem >= 4
+            _lq_launch_tile!(Y, X, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(4))
+            t0 += 4
+        elseif rem >= 2
+            _lq_launch_tile!(Y, X, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(2))
+            t0 += 2
+        else
+            _lq_launch_tile!(Y, X, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(1))
+            t0 += 1
+        end
+    end
+    return Y
+end
 
 function _lq_gemv!(Y, X, q::LavaQ8Quant)
-    kern = _lq8_gemv_kernel!(Lava.KernelAbstractions.get_backend(X))
-    kern(
-        Y,
-        q.qs,
-        q.d,
-        X,
-        size(X, 1),
-        q.ne0,
-        q.nrows;
-        ndrange=_LQ8_LANES * cld(q.nrows, _LQ8_ROWS),
-        workgroupsize=(_LQ8_LANES,),
-    )
+    ntok = size(X, 1)
+    be = Lava.KernelAbstractions.get_backend(X)
+    if ntok <= 1
+        kern = _lq8_gemv_kernel!(be)
+        kern(
+            Y, q.qs, q.d, X, ntok, q.ne0, q.nrows;
+            ndrange=_LQ8_LANES * cld(q.nrows, _LQ8_ROWS),
+            workgroupsize=(_LQ8_LANES,),
+        )
+        return Y
+    end
+    tkern = _lq8_gemv_tile_kernel!(be)
+    nd = _LQ8_LANES * cld(q.nrows, _LQ8_ROWS)
+    wg = (_LQ8_LANES,)
+    t0 = 1
+    while t0 <= ntok
+        rem = ntok - t0 + 1
+        if rem >= 8
+            tkern(Y, q.qs, q.d, X, ntok, t0, q.ne0, q.nrows, Val(8); ndrange=nd, workgroupsize=wg)
+            t0 += 8
+        elseif rem >= 4
+            tkern(Y, q.qs, q.d, X, ntok, t0, q.ne0, q.nrows, Val(4); ndrange=nd, workgroupsize=wg)
+            t0 += 4
+        elseif rem >= 2
+            tkern(Y, q.qs, q.d, X, ntok, t0, q.ne0, q.nrows, Val(2); ndrange=nd, workgroupsize=wg)
+            t0 += 2
+        else
+            tkern(Y, q.qs, q.d, X, ntok, t0, q.ne0, q.nrows, Val(1); ndrange=nd, workgroupsize=wg)
+            t0 += 1
+        end
+    end
     return Y
 end
 
@@ -818,7 +1091,7 @@ end
 # emptied once it holds _LQ_SCRATCH_MAX shapes, so a run over many prompt
 # lengths cannot grow VRAM without bound.
 const _LQ_SCRATCH = Dict{Tuple{DataType, Symbol, Tuple{Vararg{Int}}}, Any}()
-const _LQ_SCRATCH_MAX = 24
+const _LQ_SCRATCH_MAX = 96
 
 function _lq_scratch(::Type{T}, tag::Symbol, dims::Tuple{Vararg{Int}}) where {T}
     key = (T, tag, dims)
