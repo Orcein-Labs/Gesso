@@ -154,6 +154,171 @@ function _q4x_dev_f32(dm::LavaQwen4exp, name::String)
     end
 end
 
+# Row-major F32 router weights for GPU top-k routing (`ne0` contiguous per expert row).
+function _q4x_dev_router(dm::LavaQwen4exp, name::String)
+    haskey(dm.cpu.index, name) || return nothing
+    Int(Lava.device_subgroup_size()) == 32 || return nothing
+    h = Gesso.Inference._q4x_w(dm.cpu, name)
+    h isa Matrix{Float32} && size(h, 2) % 4 == 0 || return nothing
+    return get!(dm.dev, name * "#rt") do
+        host = vec(Matrix{Float32}(transpose(h)))
+        _q4x_budget!(dm, sizeof(host))
+        _lava_upload(Float32, host)
+    end
+end
+
+# Coalesced Split-K F32 GEMV reading row-major W (nrows x ne0) and XT (ne0, ntok).
+@kernel cpu=false function _q4x_f32_sk_xt_kernel!(
+    part, W, XT, t0::Int, ne0::Int, nrows::Int, ::Val{B}, ::Val{SK},
+) where {B,SK}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    wid = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    wid <= nrows * SK || return
+    r = (wid - 1) ÷ SK + 1
+    k = (wid - 1) % SK
+    ce = ne0 ÷ SK
+    e0 = k * ce
+    e1 = (k + 1) * ce
+    woff = (r - 1) * ne0 + 1
+    accs = _lq_tzero(Val(B))
+    xb = (t0 - 1) * ne0 + 1
+    e = e0 + lane
+    while e < e1
+        w = W[woff+e]
+        accs = _lq_tfma_xt(accs, w, XT, xb + e, ne0)
+        e += sgs
+    end
+    _lq_sk_part!(part, ((r - 1) * SK + k) * B, lane, accs)
+end
+
+# Lock-free 1-subgroup-per-token Split-K reduce + softmax + top-n_used selection with
+# exact smallest-expert-id tie breaking, packing `(live, experts..., wts...)` into BAR `out`.
+@kernel cpu=false function _q4x_route_topk_kernel!(
+    out, logits, part, n_exp::Int, n_used::Int, t0::Int, count::Int, ::Val{B}, ::Val{SK}
+) where {B,SK}
+    lane = Int(Lava.subgroup_lane())
+    sgs = Int(Lava.subgroup_size())
+    t_rel = @index(Group, Linear)
+    t_rel <= count || return
+    t = t0 + t_rel - 1
+    sh_w = @localmem Float32 (32,)
+    lbase = (t_rel - 1) * n_exp
+    mx_l = -Inf32
+    e = lane + 1
+    while e <= n_exp
+        p0 = (e - 1) * SK * B + t_rel
+        v = 0.0f0
+        for sk in 0:(SK-1)
+            v += part[p0+sk*B]
+        end
+        logits[lbase+e] = v
+        v > mx_l && (mx_l = v)
+        e += sgs
+    end
+    mx = Lava.subgroup_max(mx_l)
+    s_l = 0.0f0
+    e = lane + 1
+    while e <= n_exp
+        v = exp(logits[lbase+e] - mx)
+        logits[lbase+e] = v
+        s_l += v
+        e += sgs
+    end
+    s = Lava.subgroup_add(s_l)
+    invs = s > 0.0f0 ? (1.0f0 / s) : 0.0f0
+    wsum = 0.0f0
+    for k in 1:n_used
+        best_v = -1.0f0
+        best_e = n_exp + 1
+        e = lane + 1
+        while e <= n_exp
+            v = logits[lbase+e] * invs
+            if v > best_v
+                best_v = v
+                best_e = e
+            end
+            e += sgs
+        end
+        gmax = Lava.subgroup_max(best_v)
+        cand = best_v == gmax ? UInt32(best_e) : UInt32(n_exp + 1)
+        win_e = Int(Lava.subgroup_min(cand))
+        # Each logit slot is cleared only by the lane that owns it, avoiding cross-lane races.
+        (win_e <= n_exp && ((win_e - 1) % sgs) == lane) && (logits[lbase+win_e] = -1.0f0)
+        if lane == 0
+            out[(t-1)*(1+2*n_used)+1+k] = UInt32(win_e)
+            sh_w[k] = gmax
+        end
+        wsum += gmax
+    end
+    if lane == 0
+        out_base = (t - 1) * (1 + 2 * n_used)
+        live = wsum > 0.0f0 && n_used <= 32
+        out[out_base+1] = live ? UInt32(1) : UInt32(0)
+        invw = live ? (1.0f0 / wsum) : 0.0f0
+        for k in 1:n_used
+            out[out_base+1+n_used+k] = reinterpret(UInt32, sh_w[k] * invw)
+        end
+    end
+end
+
+function _q4x_route_bar(dm::LavaQwen4exp, need::Int)
+    cap = max(need, 16 * (1 + 2 * 16))
+    key = (:q4x_route_bar, (cap,))
+    entry = get(dm.scratch, key, nothing)
+    if entry === nothing
+        bar = try
+            Lava.LavaArray{UInt32}(undef, cap; unified=true)
+        catch
+            Lava.LavaArray{UInt32}(undef, cap)
+        end
+        entry = (bar, Vector{UInt32}(undef, cap))
+        dm.scratch[key] = entry
+    end
+    return entry::Tuple{Lava.LavaArray{UInt32,1},Vector{UInt32}}
+end
+
+function _q4x_gpu_route!(
+    dm::LavaQwen4exp, rt_w::Lava.LavaArray{Float32,1}, xt_or_x::Lava.LavaArray{Float32,2},
+    T::Int, ne0::Int, n_exp::Int, n_used::Int,
+)
+    be = KA.get_backend(xt_or_x)
+    sgs = Int(Lava.device_subgroup_size())
+    rpw = _LQ8_LANES ÷ sgs
+    sk = (ne0 >= 256 && ne0 % 4 == 0) ? 4 : 1
+    vsk = sk == 4 ? Val(4) : Val(1)
+    need = T * (1 + 2 * n_used)
+    bar_dev, bar_host = _q4x_route_bar(dm, need)
+    t0 = 1
+    while t0 <= T
+        rem = T - t0 + 1
+        vb, step = (rem >= 16 || (rem >= 9 && T <= 16 && size(xt_or_x, 2) >= t0 + 15)) ? (Val(16), 16) :
+                   rem >= 8 ? (Val(8), 8) :
+                   rem >= 4 ? (Val(4), 4) :
+                   rem >= 2 ? (Val(2), 2) : (Val(1), 1)
+        count = min(step, rem)
+        part = _lq_scratch(Float32, :q4x_rt_part, (n_exp * sk * step,))
+        logits = _lq_scratch(Float32, :q4x_rt_log, (n_exp * step,))
+        _q4x_f32_sk_xt_kernel!(be)(
+            part, rt_w, xt_or_x, t0, ne0, n_exp, vb, vsk;
+            ndrange=_LQ8_LANES * cld(n_exp * sk, rpw), workgroupsize=(_LQ8_LANES,),
+        )
+        _q4x_route_topk_kernel!(be)(
+            bar_dev, logits, part, n_exp, n_used, t0, count, vb, vsk;
+            ndrange=32 * count, workgroupsize=(32,),
+        )
+        t0 += step
+    end
+    GC.@preserve bar_host Lava.copy_buffer!(
+        :download, bar_dev.buf[], Ptr{UInt8}(pointer(bar_host)), need * 4;
+        offset=bar_dev.offset,
+    )
+    return bar_host
+end
+
 # A dense vector as a (1, n) row, for the shared-expert gate.
 function _q4x_dev_row(dm::LavaQwen4exp, name::String)
     return get!(dm.dev, name * "#row") do
@@ -217,26 +382,26 @@ function _q4x_buf(dm::LavaQwen4exp, tag::Symbol, dims::Tuple{Vararg{Int}}, own::
     return a::Lava.LavaArray{Float32,length(dims)}
 end
 
-function _q4x_gemm!(Y::Lava.LavaArray, X::Lava.LavaArray, W)
+function _q4x_gemm!(Y::Lava.LavaArray, X::Lava.LavaArray, W; xt=nothing)
     if W isa LavaDenseQuant
-        _lq_matmul_fast!(Y, X, W)
+        _lq_matmul_fast!(Y, X, W; xt)
     else
         mul!(Y, X, transpose(W), 1.0f0, 0.0f0)
     end
     return Y
 end
 
-function _q4x_gemm(X::Lava.LavaArray, W)
+function _q4x_gemm(X::Lava.LavaArray, W; xt=nothing)
     Y = Lava.LavaArray{Float32}(undef, size(X, 1), size(W, 1))
-    return _q4x_gemm!(Y, X, W)
+    return _q4x_gemm!(Y, X, W; xt)
 end
 
 _q4x_dmm(dm::LavaQwen4exp, X::Lava.LavaArray, name::String) = _q4x_gemm(X, _q4x_dev(dm, name))
 
-function _q4x_dmm(dm::LavaQwen4exp, X::Lava.LavaArray, name::String, tag::Symbol, own::Bool)
+function _q4x_dmm(dm::LavaQwen4exp, X::Lava.LavaArray, name::String, tag::Symbol, own::Bool; xt=nothing)
     W = _q4x_dev(dm, name)
     Y = _q4x_buf(dm, tag, (size(X, 1), size(W, 1)), own)
-    return _q4x_gemm!(Y, X, W)
+    return _q4x_gemm!(Y, X, W; xt)
 end
 
 # Launch helper: kernel f on the backend of ref, n work items, n appended as
@@ -268,6 +433,147 @@ _q4x_dtap!(taps, name::String, x) = (taps[name] = Array(x); nothing)
     end
 end
 
+# Lock-free one-subgroup-per-(token, group) RMS norm for wide groups (nw >= 64).
+@kernel cpu=false function _q4x_group_rms_sg_kernel!(y, x, w, nw::Int, T::Int, ngrp::Int, eps::Float32, shared::Bool)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    gid = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid
+    gid < T * ngrp || return
+    t = gid % T + 1
+    base = (gid ÷ T) * nw
+    acc = 0.0f0
+    c = lane + 1
+    while c <= nw
+        v = x[t, base+c]
+        acc += v * v
+        c += sgs
+    end
+    red = Lava.subgroup_add(acc)
+    r = 1.0f0 / sqrt(red / Float32(nw) + eps)
+    c = lane + 1
+    while c <= nw
+        y[t, base+c] = (x[t, base+c] * r) * w[shared ? c : base+c]
+        c += sgs
+    end
+end
+
+# Register-resident F32 GDN recurrence for dk == 128 on 32-lane subgroups.
+@kernel cpu=false function _q4x_gdn_fast_kernel!(
+    out, q, k, v, g, beta, state,
+    nk::Int, nv::Int, group::Int, seq::Int, l2norm::Bool, v_head_tiled::Bool,
+)
+    lane = Int(Lava.subgroup_lane())
+    gid = @index(Group, Linear)
+    hh = (gid - 1) % nv + 1
+    j = (gid - 1) ÷ nv + 1
+    h = v_head_tiled ? (hh - 1) % nk + 1 : (hh - 1) ÷ group + 1
+    d1 = lane + 1
+    d2 = lane + 33
+    d3 = lane + 65
+    d4 = lane + 97
+    s1 = state[hh, d1, j]
+    s2 = state[hh, d2, j]
+    s3 = state[hh, d3, j]
+    s4 = state[hh, d4, j]
+    inv_sqrt_dk = 1.0f0 / sqrt(128.0f0)
+    for t in 1:seq
+        q1 = q[t, h, d1]; q2 = q[t, h, d2]; q3 = q[t, h, d3]; q4 = q[t, h, d4]
+        k1 = k[t, h, d1]; k2 = k[t, h, d2]; k3 = k[t, h, d3]; k4 = k[t, h, d4]
+        if l2norm
+            sq = Lava.subgroup_add(q1 * q1 + q2 * q2 + q3 * q3 + q4 * q4)
+            sk = Lava.subgroup_add(k1 * k1 + k2 * k2 + k3 * k3 + k4 * k4)
+            iq = inv_sqrt_dk / sqrt(sq + 1.0f-6)
+            ik = 1.0f0 / sqrt(sk + 1.0f-6)
+        else
+            iq = inv_sqrt_dk
+            ik = 1.0f0
+        end
+        q1 *= iq; q2 *= iq; q3 *= iq; q4 *= iq
+        k1 *= ik; k2 *= ik; k3 *= ik; k4 *= ik
+        dt = exp(g[t, hh])
+        s1 *= dt; s2 *= dt; s3 *= dt; s4 *= dt
+        kv = Lava.subgroup_add(s1 * k1 + s2 * k2 + s3 * k3 + s4 * k4)
+        delta = (v[t, hh, j] - kv) * beta[t, hh]
+        s1 += k1 * delta; s2 += k2 * delta; s3 += k3 * delta; s4 += k4 * delta
+        acc = Lava.subgroup_add(s1 * q1 + s2 * q2 + s3 * q3 + s4 * q4)
+        lane == 0 && (out[t, hh, j] = acc)
+    end
+    state[hh, d1, j] = s1
+    state[hh, d2, j] = s2
+    state[hh, d3, j] = s3
+    state[hh, d4, j] = s4
+end
+
+function _q4x_gdn_fast!(out, q, k, v, g, beta, state; l2norm::Bool=true, v_head_tiled::Bool=true)
+    seq, nk, dk = size(q)
+    nv, dv = size(v, 2), size(v, 3)
+    if dk == 128 && Int(Lava.device_subgroup_size()) == 32
+        _q4x_gdn_fast_kernel!(KA.get_backend(q))(
+            out, q, k, v, g, beta, state,
+            Int(nk), Int(nv), Int(nv ÷ nk), Int(seq), l2norm, v_head_tiled;
+            ndrange=32 * nv * dv,
+            workgroupsize=(32,),
+        )
+        return out
+    end
+    return _lava_gdn_reference!(out, q, k, v, g, beta, state; l2norm, v_head_tiled)
+end
+
+# Lock-free subgroup GDN head RMS norm + gate + merge (zero @localmem, zero barriers).
+@kernel cpu=false function _q4x_gdn_gnorm_sg_kernel!(
+    merged, core, z, norm_w, nv::Int, dv::Int, T::Int, eps::Float32, sigmoid::Bool
+)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    gi = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    gi <= T * nv || return
+    hh = (gi - 1) % nv + 1
+    t = (gi - 1) ÷ nv + 1
+    acc = 0.0f0
+    j = lane + 1
+    while j <= dv
+        c = core[t, hh, j]
+        acc += c * c
+        j += sgs
+    end
+    ss = Lava.subgroup_add(acc)
+    inv = 1.0f0 / sqrt(ss / Float32(dv) + eps)
+    base = (hh - 1) * dv
+    j = lane + 1
+    while j <= dv
+        zv = z[t, base+j]
+        gate = sigmoid ? 1.0f0 / (1.0f0 + exp(-zv)) : zv / (1.0f0 + exp(-zv))
+        merged[t, base+j] = (core[t, hh, j] * inv) * norm_w[j] * gate
+        j += sgs
+    end
+end
+
+# Coalesced 1-row dot kernel reading transposed XT (NE, T) against vector w (NE).
+@kernel cpu=false function _q4x_row_dot_xt_kernel!(sg, xt, w, T::Int, NE::Int)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    t = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    t <= T || return
+    acc = 0.0f0
+    xb = (t - 1) * NE
+    c = lane + 1
+    while c <= NE
+        acc += xt[xb+c] * w[c]
+        c += sgs
+    end
+    red = Lava.subgroup_add(acc)
+    lane == 0 && (sg[t] = red)
+end
+
 # mixed[t, c] = sum_s xn[t, c+NE*s] * sigm(gate[t, c+NE*s]) / HC
 @kernel cpu=false function _q4x_hc_mix_kernel!(mixed, xn, gate, T::Int, NE::Int, HC::Int, n::Int)
     i = @index(Global, Linear)
@@ -288,13 +594,16 @@ end
     i = @index(Global, Linear)
     i <= n || return
     t = (i - 1) % T + 1
-    r = (i - 1) ÷ T + 1
-    c = (r - 1) % NE + 1
-    s = (r - 1) ÷ NE
-    ss = fc == 3 ? HC - 1 - s : s
-    sg = 1.0f0 / (1.0f0 + exp(-inj[t, ss+1] / Float32(HC)))
-    w = fc == 4 ? sg : 2.0f0 * sg
-    y[t, r] = res[t, r] + out[t, c] * w
+    c = (i - 1) ÷ T + 1
+    ov = out[t, c]
+    inv_hc = 1.0f0 / Float32(HC)
+    for s in 0:(HC-1)
+        ss = fc == 3 ? HC - 1 - s : s
+        sg = 1.0f0 / (1.0f0 + exp(-inj[t, ss+1] * inv_hc))
+        w = fc == 4 ? sg : 2.0f0 * sg
+        r = c + NE * s
+        y[t, r] = res[t, r] + ov * w
+    end
 end
 
 # PLE gate per (token, stream): sc = <key_s, qry_s> / sqrt(NE),
@@ -655,7 +964,17 @@ end
 function _q4x_dev_group_rms!(y::Lava.LavaArray, x::Lava.LavaArray, nw::Int, w, eps)
     T, F = size(x)
     shared = size(w, 1) == nw
-    _q4x_run!(_q4x_group_rms_kernel!, x, T * (F ÷ nw), y, x, w, nw, T, Float32(eps), shared)
+    ngrp = F ÷ nw
+    if nw >= 64
+        rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+        _q4x_group_rms_sg_kernel!(KA.get_backend(x))(
+            y, x, w, nw, T, ngrp, Float32(eps), shared;
+            ndrange=_LQ8_LANES * cld(T * ngrp, rpw),
+            workgroupsize=(_LQ8_LANES,),
+        )
+    else
+        _q4x_run!(_q4x_group_rms_kernel!, x, T * ngrp, y, x, w, nw, T, Float32(eps), shared)
+    end
     return y
 end
 
@@ -714,7 +1033,7 @@ end
 function _q4x_dev_hc_combine!(y::Lava.LavaArray, cfg::Gesso.Inference.Qwen4expConfig, res, out, inj, fc::Int=0)
     NE, HC = cfg.n_embd, cfg.n_hc
     T = size(res, 1)
-    _q4x_run!(_q4x_hc_combine_kernel!, y, T * NE * HC, y, res, out, inj, T, NE, HC, fc)
+    _q4x_run!(_q4x_hc_combine_kernel!, y, T * NE, y, res, out, inj, T, NE, HC, fc)
     return y
 end
 
@@ -838,18 +1157,19 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     T = size(x, 1)
     nk, dk, nv, dv = cfg.ssm_nk, cfg.ssm_dk, cfg.ssm_nv, cfg.ssm_dv
     own = taps === nothing
+    xt = (T >= 2 && T < _lq_gemm_min()) ? _lq_get_xt(x) : x
     if haskey(dm.cpu.index, p * "attn_qkv_gate.weight")
-        qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight", :gdn_qg, own)
+        qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight", :gdn_qg, own; xt)
         nqkv = 2 * nk * dk + nv * dv
         qkv = _q4x_buf(dm, :gdn_qkv, (T, nqkv), own)
         z = _q4x_buf(dm, :gdn_z, (T, size(qg, 2) - nqkv), own)
         _q4x_run!(_q4x_col_split_kernel!, qg, T * size(qg, 2), qkv, z, qg, nqkv, T)
     else
-        qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight", :gdn_qkv, own)
-        z = _q4x_dmm(dm, x, p * "attn_gate.weight", :gdn_z, own)
+        qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight", :gdn_qkv, own; xt)
+        z = _q4x_dmm(dm, x, p * "attn_gate.weight", :gdn_z, own; xt)
     end
     if haskey(dm.cpu.index, p * "ssm_beta_alpha.weight")
-        ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight", :gdn_ba, own)
+        ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight", :gdn_ba, own; xt)
         beta = _q4x_buf(dm, :gdn_beta, (T, nv), own)
         sp = _q4x_buf(dm, :gdn_sp, (T, nv), own)
         g = _q4x_buf(dm, :gdn_g, (T, nv), own)
@@ -862,9 +1182,9 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
             a
         end : nothing
     else
-        beta = _q4x_dmm(dm, x, p * "ssm_beta.weight", :gdn_beta, own)
+        beta = _q4x_dmm(dm, x, p * "ssm_beta.weight", :gdn_beta, own; xt)
         beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
-        alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight", :gdn_alpha, own)
+        alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight", :gdn_alpha, own; xt)
         sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
     end
     k = cfg.conv_kernel
@@ -882,11 +1202,14 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     _q4x_run!(_q4x_qkv_silu_split_kernel!, craw, T * C, qd, kd, vd, c, craw, taps !== nothing, T, nk, dk, nv, dv)
     state = get!(() -> Lava.LavaArray{Float32}(zeros(Float32, nv, dk, dv)), st.ssm, il)
     core = _q4x_buf(dm, :gdn_core, (T, nv, dv), own)
-    _lava_gdn_reference!(core, qd, kd, vd, g, beta, state; l2norm=true, v_head_tiled=true)
+    _q4x_gdn_fast!(core, qd, kd, vd, g, beta, state; l2norm=true, v_head_tiled=true)
     merged = _q4x_buf(dm, :gdn_merged, (T, nv * dv), own)
-    gnorm = _lava_gdn_gnorm_kernel!(KA.get_backend(core))
-    gnorm(merged, core, z, _q4x_dev_f32(dm, p * "ssm_norm.weight"), nv, dv,
-        Float32(cfg.eps), fc != 1; ndrange=T * nv * _LH_RED_LANES, workgroupsize=(_LH_RED_LANES,))
+    rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+    _q4x_gdn_gnorm_sg_kernel!(KA.get_backend(core))(
+        merged, core, z, _q4x_dev_f32(dm, p * "ssm_norm.weight"), nv, dv, T,
+        Float32(cfg.eps), fc != 1;
+        ndrange=_LQ8_LANES * cld(T * nv, rpw), workgroupsize=(_LQ8_LANES,),
+    )
     out = _q4x_dmm(dm, merged, p * "ssm_out.weight", :blk_out, own)
     if taps !== nothing
         _q4x_dtap!(taps, "linear_attn_qkv_mixed-$il", qkv)
@@ -910,16 +1233,17 @@ function _q4x_dev_attn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps
     T = size(x, 1)
     NH, NKV, HD = cfg.n_head, cfg.n_head_kv, cfg.head_dim
     own = taps === nothing
-    qf = _q4x_dmm(dm, x, p * "attn_q.weight", :attn_qf, own)
+    xt = (T >= 2 && T < _lq_gemm_min()) ? _lq_get_xt(x) : x
+    qf = _q4x_dmm(dm, x, p * "attn_q.weight", :attn_qf, own; xt)
     qraw = _q4x_buf(dm, :attn_qraw, (T, NH * HD), own)
     gt = _q4x_buf(dm, :attn_gt, (T, NH * HD), own)
     _q4x_run!(_q4x_qgate_split_kernel!, qraw, T * NH * HD, qraw, gt, qf, HD, T)
     q = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_q, (T, NH * HD), own), qraw, HD,
                             _q4x_dev_f32(dm, p * "attn_q_norm.weight"), cfg.eps)
-    kraw = _q4x_dmm(dm, x, p * "attn_k.weight", :attn_kraw, own)
+    kraw = _q4x_dmm(dm, x, p * "attn_k.weight", :attn_kraw, own; xt)
     k = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_k, (T, NKV * HD), own), kraw, HD,
                             _q4x_dev_f32(dm, p * "attn_k_norm.weight"), cfg.eps)
-    v = _q4x_dmm(dm, x, p * "attn_v.weight", :attn_v, own)
+    v = _q4x_dmm(dm, x, p * "attn_v.weight", :attn_v, own; xt)
     _q4x_dtap!(taps, "Qcur_normed-$il", q)
     _q4x_dtap!(taps, "Kcur_normed-$il", k)
     _q4x_dtap!(taps, "Vcur-$il", v)
@@ -956,7 +1280,6 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     T, NE = size(x)
     own = taps === nothing
     router = Gesso.Inference._q4x_w(m, p * "ffn_gate_inp.weight")
-    xh = Array(x)
     ge = Gesso.Inference._q4x_w(m, p * "ffn_gate_exps.weight")
     ue = Gesso.Inference._q4x_w(m, p * "ffn_up_exps.weight")
     de = Gesso.Inference._q4x_w(m, p * "ffn_down_exps.weight")
@@ -971,26 +1294,59 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     act = _q4x_buf(dm, :ffn_act, (T, ff_sh), own)
     sh = _q4x_buf(dm, :ffn_sh, (T, NE), own)
     sg = _q4x_buf(dm, :ffn_sg, (T, 1), own)
+    xt = T >= 2 ? _lq_get_xt(x; tag=:q4x_ffn_xt) : x
     run_shexp() = begin
-        _q4x_gemm!(gs, x, gs_w)
-        _q4x_gemm!(us, x, us_w)
+        _q4x_gemm!(gs, x, gs_w; xt)
+        _q4x_gemm!(us, x, us_w; xt)
         _q4x_run!(_q4x_swiglu_kernel!, act, length(act), act, gs, us)
         _q4x_gemm!(sh, act, ds_w)
-        _q4x_gemm!(sg, x, sg_w)
+        rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+        _q4x_row_dot_xt_kernel!(KA.get_backend(x))(
+            sg, xt, sg_w, T, NE;
+            ndrange=_LQ8_LANES * cld(T, rpw), workgroupsize=(_LQ8_LANES,),
+        )
     end
 
     moe_hits = _q4x_buf(dm, :ffn_moe_hits, (T, NE), own)
     moe_miss = _q4x_buf(dm, :ffn_moe_miss, (T, NE), own)
     _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
-    use_hot = _q4x_lhot_enabled() && _lhot_wants_window(xh, ge, ue, de, dm.hot_layers)
+    use_hot = _q4x_lhot_enabled() && _lhot_wants_window_t(T, ge, ue, de, dm.hot_layers)
     has_hits = false
     has_miss = false
     if use_hot
-        has_hits, has_miss = _lhot_moe_window!(
-            moe_hits, moe_miss, x, xh, router, ge, ue, de, cfg.n_used;
-            overlap=run_shexp,
-        )
+        rt_w = T >= 2 ? _q4x_dev_router(dm, p * "ffn_gate_inp.weight") : nothing
+        if rt_w !== nothing
+            route_host = _q4x_gpu_route!(dm, rt_w, xt, T, NE, ge.n_exp, cfg.n_used)
+            pre_route(live_v, ex_v, wt_v, nu_k) = begin
+                any_live = false
+                stride = 1 + 2 * nu_k
+                @inbounds for t in 1:T
+                    base = (t - 1) * stride
+                    lv = route_host[base+1] != UInt32(0)
+                    live_v[t] = lv
+                    any_live |= lv
+                    if lv
+                        for k in 1:nu_k
+                            ex_v[k, t] = Int(route_host[base+1+k])
+                            wt_v[k, t] = reinterpret(Float32, route_host[base+1+nu_k+k])
+                        end
+                    end
+                end
+                return any_live
+            end
+            has_hits, has_miss = _lhot_moe_window!(
+                moe_hits, moe_miss, x, nothing, router, ge, ue, de, cfg.n_used;
+                overlap=run_shexp, xt=xt, pre_route=pre_route,
+            )
+        else
+            xh = Array(x)
+            has_hits, has_miss = _lhot_moe_window!(
+                moe_hits, moe_miss, x, xh, router, ge, ue, de, cfg.n_used;
+                overlap=run_shexp, xt=xt,
+            )
+        end
     else
+        xh = Array(x)
         _q4x_lhot_enabled() && T > _lhot_max_tokens() && _lhot_suspend!()
         run_shexp()
         Lava.submit!(KALava().dispatch_bq)

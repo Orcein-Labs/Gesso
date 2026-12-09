@@ -262,6 +262,107 @@ else
                 _lq4_ext._lq_matmul_fast!(Y, _lq4_dev(X), dq8)
                 _lq4_check(worst, "q8 tiled T=$Tm", Y, Float64.(X) * transpose(W64))
             end
+
+            # Split-K Q8_0 (nrows=260, ne0=2048) parity
+            nr_sk, ne_sk = 260, 2048
+            nb_sk = nr_sk * (ne_sk >> 5)
+            raw_sk = rand(rng, UInt8, 34 * nb_sk)
+            for b in 0:(nb_sk-1)
+                d = Float16((rand(rng) * 0.05 + 0.005) * (rand(rng) < 0.5 ? -1 : 1))
+                raw_sk[(34*b+1):(34*b+2)] .= reinterpret(UInt8, [d])
+            end
+            qmsk = _lq4_inf.QuantMatrix(raw_sk, 0, _lq4_inf.GGML_TYPE_Q8_0, ne_sk, nr_sk, div(ne_sk, 32) * 34, Int64(32))
+            Wsk64 = Float64.(_lq4_inf._quant_host_f32(qmsk))
+            dqsk = _lq4_ext._lq_upload(qmsk)
+            for Tm in (1, 8, 12, 16)
+                Xs = randn(rng, Float32, Tm, ne_sk) .* 0.1f0
+                Ys = Lava.LavaArray{Float32}(zeros(Float32, Tm, nr_sk))
+                _lq4_ext._lq_matmul_fast!(Ys, _lq4_dev(Xs), dqsk)
+                _lq4_check(worst, "q8 splitk T=$Tm", Ys, Float64.(Xs) * transpose(Wsk64))
+            end
+        end
+
+        @testset "subgroup RMS (nw=256, 2048), dk=128 GDN fast F32, and subgroup gnorm" begin
+            for (nw, ncols) in ((256, 1024), (2048, 8192))
+                xr = randn(rng, Float32, 8, ncols)
+                for w in (1f0 .+ 0.1f0 .* randn(rng, Float32, nw),
+                          1f0 .+ 0.1f0 .* randn(rng, Float32, ncols))
+                    ref = _lq4_inf._q4x_group_rms(xr, nw, w, cfg.eps)
+                    dev = _lq4_ext._q4x_dev_group_rms(_lq4_dev(xr), nw, _lq4_dev(w), cfg.eps)
+                    _lq4_check(worst, "group_rms_sg nw=$nw w=$(length(w))", dev, ref)
+                end
+            end
+
+            seqg, nkg, nvg, dkg, dvg = 6, 2, 4, 128, 128
+            qg = randn(rng, Float32, seqg, nkg, dkg)
+            kg = randn(rng, Float32, seqg, nkg, dkg)
+            vg = randn(rng, Float32, seqg, nvg, dvg)
+            gg = -0.2f0 .* abs.(randn(rng, Float32, seqg, nvg))
+            bg = 0.2f0 .+ 0.6f0 .* rand(rng, Float32, seqg, nvg)
+            s0 = 0.05f0 .* randn(rng, Float32, nvg, dkg, dvg)
+            scpu = copy(s0); sgpu = _lq4_dev(s0)
+            ocpu = zeros(Float32, seqg, nvg, dvg); ogpu = Lava.LavaArray{Float32}(zeros(Float32, seqg, nvg, dvg))
+            _lq4_inf._cpu_gated_delta_rule!(ocpu, qg, kg, vg, gg, bg, scpu; l2norm=true, v_head_tiled=true)
+            _lq4_ext._q4x_gdn_fast!(ogpu, _lq4_dev(qg), _lq4_dev(kg), _lq4_dev(vg), _lq4_dev(gg), _lq4_dev(bg), sgpu;
+                                    l2norm=true, v_head_tiled=true)
+            _lq4_check(worst, "gdn_fast dk=128 out", ogpu, ocpu)
+            _lq4_check(worst, "gdn_fast dk=128 state", sgpu, scpu)
+
+            zg = randn(rng, Float32, seqg, nvg * dvg)
+            nwg = 1f0 .+ 0.1f0 .* randn(rng, Float32, dvg)
+            mref = _lq4_inf._q4x_group_rms(reshape(permutedims(ocpu, (1, 3, 2)), seqg, nvg * dvg), dvg, nwg, cfg.eps, zg)
+            mdev = Lava.LavaArray{Float32}(zeros(Float32, seqg, nvg * dvg))
+            rpw = _lq4_ext._LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+            _lq4_ext._q4x_gdn_gnorm_sg_kernel!(_lq4_ext.KA.get_backend(ogpu))(
+                mdev, ogpu, _lq4_dev(zg), _lq4_dev(nwg), nvg, dvg, seqg, Float32(cfg.eps), true;
+                ndrange=_lq4_ext._LQ8_LANES * cld(seqg * nvg, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,),
+            )
+            _lq4_check(worst, "gdn_gnorm_sg dv=128", mdev, mref)
+
+            # GPU router split-k + top-k parity vs _moe_route_token!
+            n_exp_r, ne_r, nu_r = 256, 2048, 8
+            Rw = randn(rng, Float32, n_exp_r, ne_r) .* 0.1f0
+            rt_dev = Lava.LavaArray{Float32}(vec(Matrix{Float32}(transpose(Rw))))
+            for Tr in (1, 4, 8, 12, 16)
+                xr = randn(rng, Float32, Tr, ne_r)
+                xd = _lq4_dev(xr)
+                xt = Tr >= 2 ? _lq4_ext._lq_get_xt(xd) : xd
+                be_r = _lq4_ext.KA.get_backend(xd)
+                need = Tr * (1 + 2 * nu_r)
+                bar = Lava.LavaArray{UInt32}(undef, need; unified=true)
+                host = Vector{UInt32}(undef, need)
+                t0 = 1
+                while t0 <= Tr
+                    rem = Tr - t0 + 1
+                    vb, step = (rem >= 16 || (rem >= 9 && Tr <= 16 && size(xt, 2) >= t0 + 15)) ? (Val(16), 16) :
+                               rem >= 8 ? (Val(8), 8) :
+                               rem >= 4 ? (Val(4), 4) :
+                               rem >= 2 ? (Val(2), 2) : (Val(1), 1)
+                    cnt = min(step, rem)
+                    part = _lq4_ext._lq_scratch(Float32, :q4x_rt_part, (n_exp_r * 4 * step,))
+                    lgt = _lq4_ext._lq_scratch(Float32, :q4x_rt_log, (n_exp_r * step,))
+                    rpw_r = _lq4_ext._LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+                    _lq4_ext._q4x_f32_sk_xt_kernel!(be_r)(
+                        part, rt_dev, xt, t0, ne_r, n_exp_r, vb, Val(4);
+                        ndrange=_lq4_ext._LQ8_LANES * cld(n_exp_r * 4, rpw_r), workgroupsize=(_lq4_ext._LQ8_LANES,),
+                    )
+                    _lq4_ext._q4x_route_topk_kernel!(be_r)(
+                        bar, lgt, part, n_exp_r, nu_r, t0, cnt, vb, Val(4);
+                        ndrange=32 * cnt, workgroupsize=(32,),
+                    )
+                    t0 += step
+                end
+                Lava.copy_buffer!(:download, bar.buf[], Ptr{UInt8}(pointer(host)), need * 4; offset=bar.offset)
+                ex_c = Matrix{Int}(undef, nu_r, Tr); wt_c = Matrix{Float32}(undef, nu_r, Tr)
+                lg_c = Vector{Float32}(undef, n_exp_r); ord_c = Vector{Int}(undef, n_exp_r)
+                for t in 1:Tr
+                    _lq4_inf._moe_route_token!(ex_c, wt_c, t, xr, Rw, lg_c, ord_c, nu_r)
+                    b = (t - 1) * (1 + 2 * nu_r)
+                    @test host[b+1] == UInt32(1)
+                    @test [Int(host[b+1+k]) for k in 1:nu_r] == ex_c[:, t]
+                    @test maximum(abs, [reinterpret(Float32, host[b+1+nu_r+k]) for k in 1:nu_r] .- wt_c[:, t]) <= 1.0e-5
+                end
+            end
         end
 
         println("per-op worst relative errors:")

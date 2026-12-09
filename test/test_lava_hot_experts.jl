@@ -546,4 +546,124 @@ else
             @test maximum(abs, Float64.(bad) .- Float64.(ref)) > _hot_tol(Float64.(ref))
         end
     end
+
+    @testset "windowed IQ1_M + IQ4_XS quantized banks vs dequantized F32 reference" begin
+        rngq = MersenneTwister(20261209)
+        hq, ffq, nexp_q, nused_q = 512, 256, 4, 2
+        bpe_g = div(hq, 256) * ffq * 56
+        bpe_d = div(ffq, 256) * hq * 136
+        g_raw = rand(rngq, UInt8, nexp_q * bpe_g)
+        u_raw = rand(rngq, UInt8, nexp_q * bpe_g)
+        d_raw = rand(rngq, UInt8, nexp_q * bpe_d)
+        for e in 1:nexp_q, r in 1:ffq, b in 0:(div(hq, 256)-1)
+            _HOT_INF._iq1m_write_scale!(g_raw, ((e - 1) * ffq + (r - 1)) * div(hq, 256) * 56 + b * 56, 0.04f0)
+            _HOT_INF._iq1m_write_scale!(u_raw, ((e - 1) * ffq + (r - 1)) * div(hq, 256) * 56 + b * 56, 0.04f0)
+        end
+        for e in 1:nexp_q, r in 1:hq
+            off = ((e - 1) * hq + (r - 1)) * 136
+            d_raw[(off+1):(off+2)] .= reinterpret(UInt8, [Float16(0.02f0)])
+        end
+        qgate = _HOT_INF.GgufQuantSlice(g_raw, 0, _HOT_INF.GGML_TYPE_IQ1_M, nexp_q, hq, ffq, bpe_g, Int64(256))
+        qup = _HOT_INF.GgufQuantSlice(u_raw, 0, _HOT_INF.GGML_TYPE_IQ1_M, nexp_q, hq, ffq, bpe_g, Int64(256))
+        qdown = _HOT_INF.GgufQuantSlice(d_raw, 0, _HOT_INF.GGML_TYPE_IQ4_XS, nexp_q, ffq, hq, bpe_d, Int64(256))
+        @test _HOT_EXT._lhot_eligible(qgate, qup, qdown)
+        Rq = randn(rngq, Float32, nexp_q, hq)
+        _hot_with(8) do
+            layer = _HOT_EXT._lhot_layer!(qgate, qup, qdown, 0)
+            @test layer.nslots == nexp_q
+            for e in 1:nexp_q
+                _HOT_EXT._lhot_fill!(layer, e, e)
+                layer.slot_of[e] = e
+                layer.expert_in[e] = e
+            end
+            layer.free = Int[]
+            for T in (1, 2, 8)
+                xh = randn(rngq, Float32, T, hq) .* 0.1f0
+                x = Lava.LavaArray{Float32}(xh)
+                hg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                mg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                hh, hm = _HOT_EXT._lhot_moe_window!(hg, mg, x, xh, Rq, qgate, qup, qdown, nused_q)
+                Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                @test hh && !hm
+                got = Array(hg)
+                ref = zeros(Float64, T, hq)
+                experts = Matrix{Int}(undef, nused_q, T)
+                wts = Matrix{Float32}(undef, nused_q, T)
+                logits = Vector{Float32}(undef, nexp_q)
+                order = Vector{Int}(undef, nexp_q)
+                for t in 1:T
+                    _HOT_INF._moe_route_token!(experts, wts, t, xh, Rq, logits, order, nused_q) || continue
+                    xt = Float64.(xh[t, :])
+                    for k in 1:nused_q
+                        e = experts[k, t]
+                        Wg = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qgate, e))
+                        Wu = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qup, e))
+                        Wd = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qdown, e))
+                        ref[t, :] .+= Float64(wts[k, t]) .* (Wd * ((Wg * xt ./ (1 .+ exp.(-(Wg * xt)))) .* (Wu * xt)))
+                    end
+                end
+                @test maximum(abs, Float64.(got) .- ref) <= _hot_tol(ref)
+            end
+        end
+    end
+
+    @testset "windowed IQ4_XS both banks + Split-U down across T = 1, 4, 8, 12, 16" begin
+        rng4 = MersenneTwister(20261210)
+        hq, ffq, nexp_q, nused_q = 512, 256, 12, 4
+        bpe_g = div(hq, 256) * ffq * 136
+        bpe_d = div(ffq, 256) * hq * 136
+        g_raw = rand(rng4, UInt8, nexp_q * bpe_g)
+        u_raw = rand(rng4, UInt8, nexp_q * bpe_g)
+        d_raw = rand(rng4, UInt8, nexp_q * bpe_d)
+        for e in 1:nexp_q, r in 1:ffq, b in 0:(div(hq, 256)-1)
+            off = ((e - 1) * ffq + (r - 1)) * div(hq, 256) * 136 + b * 136
+            g_raw[(off+1):(off+2)] .= reinterpret(UInt8, [Float16(0.02f0)])
+            u_raw[(off+1):(off+2)] .= reinterpret(UInt8, [Float16(0.02f0)])
+        end
+        for e in 1:nexp_q, r in 1:hq
+            off = ((e - 1) * hq + (r - 1)) * 136
+            d_raw[(off+1):(off+2)] .= reinterpret(UInt8, [Float16(0.02f0)])
+        end
+        qgate = _HOT_INF.GgufQuantSlice(g_raw, 0, _HOT_INF.GGML_TYPE_IQ4_XS, nexp_q, hq, ffq, bpe_g, Int64(256))
+        qup = _HOT_INF.GgufQuantSlice(u_raw, 0, _HOT_INF.GGML_TYPE_IQ4_XS, nexp_q, hq, ffq, bpe_g, Int64(256))
+        qdown = _HOT_INF.GgufQuantSlice(d_raw, 0, _HOT_INF.GGML_TYPE_IQ4_XS, nexp_q, ffq, hq, bpe_d, Int64(256))
+        Rq = randn(rng4, Float32, nexp_q, hq) .* 0.5f0
+        _hot_with(32) do
+            layer = _HOT_EXT._lhot_layer!(qgate, qup, qdown, 0)
+            @test layer.nslots == nexp_q
+            for e in 1:nexp_q
+                _HOT_EXT._lhot_fill!(layer, e, e)
+                layer.slot_of[e] = e
+                layer.expert_in[e] = e
+            end
+            layer.free = Int[]
+            for T in (1, 4, 8, 12, 16)
+                xh = randn(rng4, Float32, T, hq) .* 0.1f0
+                x = Lava.LavaArray{Float32}(xh)
+                hg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                mg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                hh, hm = _HOT_EXT._lhot_moe_window!(hg, mg, x, xh, Rq, qgate, qup, qdown, nused_q)
+                Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                @test hh && !hm
+                got = Array(hg)
+                ref = zeros(Float64, T, hq)
+                experts = Matrix{Int}(undef, nused_q, T)
+                wts = Matrix{Float32}(undef, nused_q, T)
+                logits = Vector{Float32}(undef, nexp_q)
+                order = Vector{Int}(undef, nexp_q)
+                for t in 1:T
+                    _HOT_INF._moe_route_token!(experts, wts, t, xh, Rq, logits, order, nused_q) || continue
+                    xt = Float64.(xh[t, :])
+                    for k in 1:nused_q
+                        e = experts[k, t]
+                        Wg = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qgate, e))
+                        Wu = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qup, e))
+                        Wd = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qdown, e))
+                        ref[t, :] .+= Float64(wts[k, t]) .* (Wd * ((Wg * xt ./ (1 .+ exp.(-(Wg * xt)))) .* (Wu * xt)))
+                    end
+                end
+                @test maximum(abs, Float64.(got) .- ref) <= _hot_tol(ref)
+            end
+        end
+    end
 end

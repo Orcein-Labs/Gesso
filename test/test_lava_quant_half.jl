@@ -155,6 +155,29 @@ else
                 @test all(errp .<= tolp)
             end
         end
+
+        @testset "iq1_m ne0=512 and wide split-k Q8_0 / BF16" begin
+            ne0_i, nrows_i = 512, 37
+            data_i = rand(rng, UInt8, nrows_i * div(ne0_i, 256) * 56)
+            for r in 1:nrows_i, j in 0:(div(ne0_i, 256)-1)
+                _lh_inf._iq1m_write_scale!(data_i, (r - 1) * div(ne0_i, 256) * 56 + j * 56, Float32(0.03 * (rand(rng) < 0.5 ? -1 : 1)))
+            end
+            qm_i = _lh_inf.QuantMatrix(data_i, 0, _lh_inf.GGML_TYPE_IQ1_M, ne0_i, nrows_i, div(ne0_i, 256) * 56, Int64(256))
+            @test _lh_ext._lq_eligible(qm_i)
+            for Tm in (1, 8)
+                Xm = randn(rng, Float32, Tm, ne0_i)
+                rm, _ = _lh_ref(qm_i, Xm)
+                dm = _lh_device_matmul(qm_i, Xm)
+                em = maximum(abs, Float64.(dm) .- rm)
+                @test em <= 1.0e-4 * max(1.0, maximum(abs, rm))
+            end
+
+            qm_b = _lh_random_matrix(rng, :bf16, 64, 2048)
+            Xb = randn(rng, Float32, 8, 2048)
+            rb, _ = _lh_ref(qm_b, Xb)
+            db = _lh_device_matmul(qm_b, Xb)
+            @test maximum(abs, Float64.(db) .- rb) <= 1.0e-4 * max(1.0, maximum(abs, rb))
+        end
     end
 
     @testset "half kinds: device bytes are the GGUF bytes" begin
