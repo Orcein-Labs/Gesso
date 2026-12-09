@@ -185,7 +185,7 @@ GGUFGemma4BPE(
     true,
 )
 
-const _GGUF_PRE = Dict("qwen35" => :qwen35, "spark2_5" => :spark2_5, "lfm2" => :lfm2)
+const _GGUF_PRE = Dict("qwen35" => :qwen35, "qwen4" => :qwen35, "spark2_5" => :spark2_5, "lfm2" => :lfm2)
 
 # --- the GGUF tokenizer section ------------------------------------------------
 
