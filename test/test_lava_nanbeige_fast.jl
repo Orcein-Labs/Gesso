@@ -403,6 +403,41 @@ else
             finally
                 _lnf_ext.free_device_prefix!(snap)
             end
+
+            # Zero-VRAM Suffix-Ngram PLD + ORCEGRAM draft_hook lossless verify parity
+            pld = _lnf_ext.FastNgramPLD(256; table_pow2=512)
+            _lnf_ext.pld_seed!(pld, Int[1, 2, 3, 4, 5, 6, 7, 1, 2])
+            _lnf_ext.pld_push!(pld, 3) # warmup
+            nd_warm = _lnf_ext.pld_draft!(pld, 4; max_draft=5)
+            @test nd_warm == 5
+            @test pld.draft_buf[1] == 5 && pld.draft_buf[2] == 6 && pld.draft_buf[3] == 7
+            @test (@allocated _lnf_ext.pld_push!(pld, 4)) == 0
+            _lnf_ext.pld_seed!(pld, Int[1, 2, 3, 4, 5, 6, 7, 1, 2, 3])
+            @test (@allocated _lnf_ext.pld_draft!(pld, 4; max_draft=5)) == 0
+
+            _lnf_ext.pld_reset!(pld)
+            pld_gen, pld_stats = _lnf_ext.fast_generate_pld!(
+                r, prompt; max_new_tokens=ngen, window=8, adaptive=true, pld=pld,
+            )
+            @test pld_gen == t1_gen
+            @test pld_stats.verify_steps >= 1
+
+            hook_calls = Ref(0)
+            hook_fn(out_buf, _hist, _anchor, max_d) = begin
+                hook_calls[] += 1
+                nd = min(3, max_d)
+                for i in 1:nd
+                    out_buf[i] = t1_gen[1]
+                end
+                return nd
+            end
+            _lnf_ext.pld_reset!(pld)
+            hook_gen, hook_stats = _lnf_ext.fast_generate_pld!(
+                r, prompt; max_new_tokens=ngen, window=8, adaptive=true, pld=pld, draft_hook=hook_fn,
+            )
+            @test hook_gen == t1_gen
+            @test hook_calls[] >= 1
+            @test hook_stats.w4_steps + hook_stats.w8_steps >= 1
         finally
             _lnf_free_runner!(r)
         end

@@ -203,6 +203,7 @@ include("lava_lfm2.jl")
 include("lava_quant_q81.jl")
 include("lava_lfm_fast.jl")
 include("lava_nanbeige_fast.jl")
+include("lava_pld.jl")
 
 # Gemma 4: device attention, norms, RoPE and KV writes; the routed FFN runs on host.
 include("lava_gemma4.jl")
