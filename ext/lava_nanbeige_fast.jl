@@ -37,9 +37,9 @@ mutable struct LavaNanbeigeFastRunner{M, TN, EH}
     ctrl_buf::Lava.LavaArray{Int32, 1}
     ctrl_ptr::Ptr{Int32}
 
-    # Device KV cache: (d_head, n_kv_heads, max_ctx + Tmax) per logical layer
-    kc::Vector{Union{Nothing, Lava.LavaArray{Float32, 3}}}
-    vc::Vector{Union{Nothing, Lava.LavaArray{Float32, 3}}}
+    # Device KV cache: (d_head, n_kv_heads, max_ctx + Tmax) Float16 per logical layer
+    kc::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
+    vc::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
 
     # Compatibility fields matching LavaLFMFastRunner caller/cleanup protocol
     hist::Vector{Union{Nothing, Lava.LavaArray{Float32, 2}}}
@@ -82,8 +82,8 @@ mutable struct LavaNanbeigeFastRunner{M, TN, EH}
     mixed_buf::Lava.LavaArray{Float32, 1} # unified=true BAR staging buffer for host embeddings
     logits_buf::Lava.LavaArray{Float32, 1}
     attn_part_buf::Lava.LavaArray{Float32, 4}
-    argmax_val::Lava.LavaArray{Float32, 2}
-    argmax_idx::Lava.LavaArray{Int32, 2}
+    argmax_val::Lava.LavaArray{Float32, 3}
+    argmax_idx::Lava.LavaArray{Int32, 3}
 
     captures::Dict{Tuple{Int, Bool}, Lava.CapturedSequence}
     pos::Int
@@ -109,12 +109,12 @@ function LavaNanbeigeFastRunner(model, tensors; max_ctx::Int=2048)
     has_final_rms = haskey(tensors, :final_rms) && tensors.final_rms !== nothing
     n_layers = length(tensors.blocks)
 
-    ctrl_buf = Lava.LavaArray{Int32, 1}(undef, 64; unified=true)
+    ctrl_buf = Lava.LavaArray{Int32, 1}(undef, _LFM_FAST_CTRL_LEN; unified=true)
     ctrl_ptr = Ptr{Int32}(ctrl_buf.buf[].mapped_ptr + ctrl_buf.offset)
     ctrl_ptr != Ptr{Int32}(0) || error("LavaNanbeigeFastRunner: BAR ctrl_buf not host-mapped")
 
-    kc = Union{Nothing, Lava.LavaArray{Float32, 3}}[nothing for _ in 1:n_layers]
-    vc = Union{Nothing, Lava.LavaArray{Float32, 3}}[nothing for _ in 1:n_layers]
+    kc = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:n_layers]
+    vc = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:n_layers]
     hist = Union{Nothing, Lava.LavaArray{Float32, 2}}[nothing for _ in 1:n_layers]
     hist_snap = Union{Nothing, Lava.LavaArray{Float32, 2}}[]
     conv_bcx = Union{Nothing, Lava.LavaArray{Float32, 2}}[]
@@ -145,8 +145,8 @@ function LavaNanbeigeFastRunner(model, tensors; max_ctx::Int=2048)
 
         attn_rms[bi] = _lfm_dev_f32(bt.attn_rms)
         ffn_rms[bi] = _lfm_dev_f32(bt.ffn_rms)
-        kc[bi] = Lava.zeros(Float32, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
-        vc[bi] = Lava.zeros(Float32, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
+        kc[bi] = Lava.zeros(Float16, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
+        vc[bi] = Lava.zeros(Float16, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
         haskey(bt, :wq_norm) && (q_norm[bi] = _lfm_dev_f32(bt.wq_norm))
         haskey(bt, :wk_norm) && (k_norm[bi] = _lfm_dev_f32(bt.wk_norm))
         haskey(bt, :loop_end_rms) && (loop_end_rms[bi] = Bool(bt.loop_end_rms))
@@ -200,8 +200,8 @@ function LavaNanbeigeFastRunner(model, tensors; max_ctx::Int=2048)
     emb_ptr != Ptr{Float32}(0) || error("LavaNanbeigeFastRunner: BAR mixed_buf not host-mapped")
     logits_buf = Lava.LavaArray{Float32, 1}(undef, vocab * Tmax)
     attn_part_buf = Lava.LavaArray{Float32, 4}(undef, _LFM_FAST_ATTN_SPLITS, n_heads, Tmax, d_head + 2)
-    argmax_val = Lava.LavaArray{Float32, 2}(undef, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
-    argmax_idx = Lava.LavaArray{Int32, 2}(undef, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
+    argmax_val = Lava.LavaArray{Float32, 3}(undef, 5, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
+    argmax_idx = Lava.LavaArray{Int32, 3}(undef, 3, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
 
     return LavaNanbeigeFastRunner{typeof(model), typeof(tensors), typeof(emb_host)}(
         model, tensors, dim, ff_dim, n_heads, n_kv_heads, d_head, group, vocab, max_ctx,
@@ -242,8 +242,8 @@ function _nanbeige_emit_forward!(r::LavaNanbeigeFastRunner, T::Int, with_head::B
     act_nt = drv(Float32, r.ffn_act_buf, (r.ff_dim, T), 0)
     logits_nt = drv(Float32, r.logits_buf, (r.vocab, T), 0)
     part4 = drv(Float32, r.attn_part_buf, (_LFM_FAST_ATTN_SPLITS, r.n_heads, T, r.d_head + 2), 0)
-    aval = drv(Float32, r.argmax_val, (_LFM_FAST_ARGMAX_CHUNKS, T), 0)
-    aidx = drv(Int32, r.argmax_idx, (_LFM_FAST_ARGMAX_CHUNKS, T), 0)
+    aval = drv(Float32, r.argmax_val, (5, _LFM_FAST_ARGMAX_CHUNKS, T), 0)
+    aidx = drv(Int32, r.argmax_idx, (3, _LFM_FAST_ARGMAX_CHUNKS, T), 0)
 
     # 1. Token embedding lookup (device quant kernel OR BAR-staged host QuantMatrix)
     emb = r.emb_quant
@@ -264,14 +264,17 @@ function _nanbeige_emit_forward!(r::LavaNanbeigeFastRunner, T::Int, with_head::B
     nh_tot = r.n_heads + r.n_kv_heads
     nsplit = _LFM_FAST_ATTN_SPLITS
     scale_attn = Float32(1 / sqrt(r.d_head))
+    normed_ready = false
 
     for bi in 1:r.n_layers
         bt = r.tensors.blocks[bi]
-        # Pre-attention RMSNorm
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.attn_rms[bi], r.dim, T, r.eps;
-            ndrange=T * 256, workgroupsize=(256,),
-        )
+        # Pre-attention RMSNorm (elided when fused into previous FFN residual add)
+        if !normed_ready
+            _lfm_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, r.attn_rms[bi], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+        end
 
         # Concurrent Q || K || V
         Lava.concurrent_dispatch_group() do
@@ -304,13 +307,14 @@ function _nanbeige_emit_forward!(r::LavaNanbeigeFastRunner, T::Int, with_head::B
             ndrange=cld(ncombine, 4) * 128, workgroupsize=(128,),
         )
         _lfm_linear_nt!(sub_nt, a_nt, bt.wo)
-        _lfm_add_nt_kernel!(be)(h_nt, sub_nt, r.dim * T; ndrange=r.dim * T, workgroupsize=(256,))
 
-        # FFN block: RMSNorm -> fused GateUpSwiGLU -> Down -> residual add
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.ffn_rms[bi], r.dim, T, r.eps;
+        # Fused attention residual add + FFN pre-norm
+        _lfm_add_rmsnorm_nt_kernel!(be)(
+            normed_nt, h_nt, sub_nt, r.ffn_rms[bi], r.dim, T, r.eps;
             ndrange=T * 256, workgroupsize=(256,),
         )
+
+        # FFN block: fused GateUpSwiGLU -> Down -> fused residual add + next norm
         wgs = bt.wgate.storage
         wus = bt.wup.storage
         if wgs isa LavaBlockQuant && wus isa LavaBlockQuant &&
@@ -326,24 +330,41 @@ function _nanbeige_emit_forward!(r::LavaNanbeigeFastRunner, T::Int, with_head::B
                 ndrange=r.ff_dim * T, workgroupsize=(256,))
         end
         _lfm_linear_nt!(sub_nt, act_nt, bt.wdown)
-        _lfm_add_nt_kernel!(be)(h_nt, sub_nt, r.dim * T; ndrange=r.dim * T, workgroupsize=(256,))
 
-        # Inter-loop RMSNorm between Loop 1 and Loop 2 (safe in-place across disjoint thread strips)
+        # Fuse FFN residual add with inter-loop RMSNorm, next block's attn_rms, or final_rms
         if r.loop_end_rms[bi] && r.final_rms !== nothing
-            _lfm_rmsnorm_nt_kernel!(be)(
-                h_nt, h_nt, r.final_rms, r.dim, T, r.eps;
+            _lfm_add_rmsnorm_inplace_nt_kernel!(be)(
+                h_nt, sub_nt, r.final_rms, r.dim, T, r.eps;
                 ndrange=T * 256, workgroupsize=(256,),
             )
+            normed_ready = false
+        elseif bi < r.n_layers
+            _lfm_add_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, sub_nt, r.attn_rms[bi + 1], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+            normed_ready = true
+        elseif with_head && r.final_rms !== nothing
+            _lfm_add_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, sub_nt, r.final_rms, r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+            normed_ready = true
+        else
+            _lfm_add_nt_kernel!(be)(h_nt, sub_nt, r.dim * T; ndrange=r.dim * T, workgroupsize=(256,))
+            normed_ready = false
         end
     end
 
     with_head || return nothing
 
     if r.final_rms !== nothing
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.final_rms, r.dim, T, r.eps;
-            ndrange=T * 256, workgroupsize=(256,),
-        )
+        if !normed_ready
+            _lfm_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, r.final_rms, r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+        end
         _lfm_linear_nt!(logits_nt, normed_nt, r.tensors.lm_head)
     else
         _lfm_linear_nt!(logits_nt, h_nt, r.tensors.lm_head)
@@ -354,7 +375,7 @@ function _nanbeige_emit_forward!(r::LavaNanbeigeFastRunner, T::Int, with_head::B
         ndrange=_LFM_FAST_ARGMAX_CHUNKS * T * 256, workgroupsize=(256,),
     )
     _lfm_argmax_stage2_kernel!(be)(
-        r.ctrl_buf, aval, aidx, _LFM_FAST_ARGMAX_CHUNKS, _LFM_FAST_CTRL_OUT - 1;
+        r.ctrl_buf, aval, aidx, _LFM_FAST_ARGMAX_CHUNKS, _LFM_FAST_CTRL_OUT - 1, _LFM_FAST_CTRL_STATS - 1;
         ndrange=T * 256, workgroupsize=(256,),
     )
     return nothing

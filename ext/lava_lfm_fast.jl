@@ -10,12 +10,33 @@ const _LFM_FAST_CTRL_POS = 1      # 0-based position of token 1
 const _LFM_FAST_CTRL_BASE = 2     # 1-based KV cache row of token 1
 const _LFM_FAST_CTRL_IN = 3       # 3..18: 0-based input token IDs (1..16)
 const _LFM_FAST_CTRL_OUT = 19     # 19..34: 0-based output argmax token IDs (1..16)
+const _LFM_FAST_CTRL_STATS = 35   # 35..130: 6 Int32s (24 B) per token: arg1, v1, arg2, v2, ent, nonfin
+const _LFM_FAST_STATS_STRIDE = 6
+const _LFM_FAST_CTRL_LEN = 160
 const _LFM_FAST_ATTN_SPLITS = 8
 const _LFM_FAST_ARGMAX_CHUNKS = 256
 
 # ---------------------------------------------------------------------------
 # 1. Coalesced (dim, T) Norm + Sandwich Post-Norm + Residual Add Kernels
 # ---------------------------------------------------------------------------
+
+@inline function _lfm_wg_inv_rms(ss::Float32, dim::Int, eps::Float32, wid::Int, lane::Int, sbuf)
+    ws = Lava.subgroup_add(ss)
+    if lane == 0
+        @inbounds sbuf[wid + 1] = ws
+    end
+    @synchronize()
+
+    if wid == 0
+        v = lane < 8 ? (@inbounds sbuf[lane + 1]) : 0.0f0
+        tot = Lava.subgroup_add(v)
+        if lane == 0
+            @inbounds sbuf[1] = 1.0f0 / sqrt(tot / Float32(dim) + eps)
+        end
+    end
+    @synchronize()
+    return @inbounds sbuf[1]
+end
 
 @kernel cpu=false function _lfm_rmsnorm_nt_kernel!(
     dst_nt,
@@ -39,22 +60,7 @@ const _LFM_FAST_ARGMAX_CHUNKS = 256
         ss += v * v
         c += 256
     end
-    ws = Lava.subgroup_add(ss)
-    if lane == 0
-        @inbounds sbuf[wid + 1] = ws
-    end
-    @synchronize()
-
-    if wid == 0
-        v = lane < 8 ? (@inbounds sbuf[lane + 1]) : 0.0f0
-        tot = Lava.subgroup_add(v)
-        if lane == 0
-            @inbounds sbuf[1] = 1.0f0 / sqrt(tot / Float32(dim) + eps)
-        end
-    end
-    @synchronize()
-
-    inv = @inbounds sbuf[1]
+    inv = _lfm_wg_inv_rms(ss, dim, eps, wid, lane, sbuf)
     c = tl
     @inbounds while c <= dim
         idx = base + c
@@ -85,26 +91,78 @@ end
         ss += v * v
         c += 256
     end
-    ws = Lava.subgroup_add(ss)
-    if lane == 0
-        @inbounds sbuf[wid + 1] = ws
-    end
-    @synchronize()
-
-    if wid == 0
-        v = lane < 8 ? (@inbounds sbuf[lane + 1]) : 0.0f0
-        tot = Lava.subgroup_add(v)
-        if lane == 0
-            @inbounds sbuf[1] = 1.0f0 / sqrt(tot / Float32(dim) + eps)
-        end
-    end
-    @synchronize()
-
-    inv = @inbounds sbuf[1]
+    inv = _lfm_wg_inv_rms(ss, dim, eps, wid, lane, sbuf)
     c = tl
     @inbounds while c <= dim
         idx = base + c
         h_nt[idx] = h_nt[idx] + sub_nt[idx] * inv * scale[c]
+        c += 256
+    end
+end
+
+@kernel cpu=false function _lfm_add_rmsnorm_nt_kernel!(
+    normed_nt,
+    h_nt,
+    @Const(sub_nt),
+    @Const(scale),
+    dim::Int,
+    T::Int,
+    eps::Float32,
+)
+    tl = @index(Local, Linear)
+    t = @index(Group, Linear)
+    wid = (tl - 1) >> 5
+    lane = (tl - 1) & 31
+    sbuf = @localmem Float32 (8,)
+
+    base = (t - 1) * dim
+    ss = 0.0f0
+    c = tl
+    @inbounds while c <= dim
+        idx = base + c
+        v = h_nt[idx] + sub_nt[idx]
+        h_nt[idx] = v
+        ss += v * v
+        c += 256
+    end
+    inv = _lfm_wg_inv_rms(ss, dim, eps, wid, lane, sbuf)
+    c = tl
+    @inbounds while c <= dim
+        idx = base + c
+        normed_nt[idx] = h_nt[idx] * inv * scale[c]
+        c += 256
+    end
+end
+
+@kernel cpu=false function _lfm_add_rmsnorm_inplace_nt_kernel!(
+    h_nt,
+    @Const(sub_nt),
+    @Const(scale),
+    dim::Int,
+    T::Int,
+    eps::Float32,
+)
+    tl = @index(Local, Linear)
+    t = @index(Group, Linear)
+    wid = (tl - 1) >> 5
+    lane = (tl - 1) & 31
+    sbuf = @localmem Float32 (8,)
+
+    base = (t - 1) * dim
+    ss = 0.0f0
+    c = tl
+    @inbounds while c <= dim
+        idx = base + c
+        v = h_nt[idx] + sub_nt[idx]
+        h_nt[idx] = v
+        ss += v * v
+        c += 256
+    end
+    inv = _lfm_wg_inv_rms(ss, dim, eps, wid, lane, sbuf)
+    c = tl
+    @inbounds while c <= dim
+        idx = base + c
+        h_nt[idx] = h_nt[idx] * inv * scale[c]
         c += 256
     end
 end
@@ -495,8 +553,8 @@ end
 
         j = tl
         @inbounds while j <= d_head
-            kc[j, hk, row1] = sbuf[j]
-            vc[j, hk, row1] = v_nt[kbase + j]
+            kc[j, hk, row1] = Float16(sbuf[j])
+            vc[j, hk, row1] = Float16(v_nt[kbase + j])
             j += 64
         end
     end
@@ -549,10 +607,10 @@ end
 
     u = k_lo + s
     @inbounds while u <= K_t
-        k0 = kc[lane + 1, hk, u]
-        k1 = kc[lane + 33, hk, u]
-        k2 = kc[lane + 65, hk, u]
-        k3 = kc[lane + 97, hk, u]
+        k0 = Float32(kc[lane + 1, hk, u])
+        k1 = Float32(kc[lane + 33, hk, u])
+        k2 = Float32(kc[lane + 65, hk, u])
+        k3 = Float32(kc[lane + 97, hk, u])
         dot = Lava.subgroup_add(q0 * k0 + q1 * k1 + q2 * k2 + q3 * k3) * scale
 
         m_new = max(m, dot)
@@ -561,10 +619,10 @@ end
         l = l * alpha + p
         m = m_new
 
-        v0 = vc[lane + 1, hk, u]
-        v1 = vc[lane + 33, hk, u]
-        v2 = vc[lane + 65, hk, u]
-        v3 = vc[lane + 97, hk, u]
+        v0 = Float32(vc[lane + 1, hk, u])
+        v1 = Float32(vc[lane + 33, hk, u])
+        v2 = Float32(vc[lane + 65, hk, u])
+        v3 = Float32(vc[lane + 97, hk, u])
         a0 = a0 * alpha + p * v0
         a1 = a1 * alpha + p * v1
         a2 = a2 * alpha + p * v2
@@ -637,9 +695,34 @@ end
 # 6. Coalesced Two-Stage Device Argmax -> BAR ctrl_buf
 # ---------------------------------------------------------------------------
 
+@inline function _lfm_sub_stats_reduce(
+    b1v::Float32, b1i::Int32, b2v::Float32, b2i::Int32,
+    m_loc::Float32, l_loc::Float32, u_loc::Float32, nf::Int32,
+)
+    w1v = Lava.subgroup_max(b1v)
+    w1i = Lava.subgroup_min(b1v == w1v ? b1i : typemax(Int32))
+    c2v = (b1i == w1i) ? b2v : b1v
+    c2i = (b1i == w1i) ? b2i : b1i
+    w2v = Lava.subgroup_max(c2v)
+    w2i = Lava.subgroup_min(c2v == w2v ? c2i : typemax(Int32))
+    mw = Lava.subgroup_max(m_loc)
+    l_adj = 0.0f0
+    u_adj = 0.0f0
+    if l_loc > 0.0f0
+        dm = m_loc - mw
+        a = exp(dm)
+        l_adj = l_loc * a
+        u_adj = a * (u_loc + dm * l_loc)
+    end
+    lw = Lava.subgroup_add(l_adj)
+    uw = Lava.subgroup_add(u_adj)
+    nfw = Lava.subgroup_or(nf)
+    return (w1v, w1i, w2v, w2i, mw, lw, uw, nfw)
+end
+
 @kernel cpu=false function _lfm_argmax_stage1_kernel!(
-    part_val,       # (nchunks, T)
-    part_idx,       # (nchunks, T)
+    part_val,          # (5, nchunks, T): [v1, v2, m, l, u]
+    part_idx,          # (3, nchunks, T): [i1, i2, nonfinite]
     @Const(logits_nt), # (V, T)
     V::Int,
     nchunks::Int,
@@ -648,49 +731,97 @@ end
     g = @index(Group, Linear)
     wid = (tl - 1) >> 5
     lane = (tl - 1) & 31
-    sval = @localmem Float32 (8,)
-    sidx = @localmem Int32 (8,)
+    sf = @localmem Float32 (40,) # 8 warps * 5 floats
+    si = @localmem Int32 (24,)   # 8 warps * 3 ints
 
     ch = (g - 1) % nchunks + 1
     t = (g - 1) ÷ nchunks + 1
     vbase = (t - 1) * V
 
-    best_v = -Inf32
-    best_i = Int32(1)
+    b1v = -Inf32
+    b1i = typemax(Int32)
+    b2v = -Inf32
+    b2i = typemax(Int32)
+    m_loc = -Inf32
+    l_loc = 0.0f0
+    u_loc = 0.0f0
+    nf = Int32(0)
+
     i = (ch - 1) * 256 + tl
     stride = nchunks * 256
     @inbounds while i <= V
         val = logits_nt[vbase + i]
-        if val > best_v
-            best_v = val
-            best_i = Int32(i)
+        bits = reinterpret(UInt32, val)
+        if (bits & UInt32(0x7f800000)) == UInt32(0x7f800000)
+            nf = Int32(1)
+        else
+            ii = Int32(i)
+            if val > b1v
+                b2v = b1v; b2i = b1i
+                b1v = val; b1i = ii
+            elseif val > b2v
+                b2v = val; b2i = ii
+            end
+            if val > m_loc
+                if l_loc > 0.0f0
+                    dm = m_loc - val
+                    alpha = exp(dm)
+                    u_loc = alpha * u_loc + dm * alpha * l_loc
+                    l_loc = l_loc * alpha + 1.0f0
+                else
+                    l_loc = 1.0f0
+                    u_loc = 0.0f0
+                end
+                m_loc = val
+            else
+                d = val - m_loc
+                p = exp(d)
+                l_loc += p
+                u_loc += d * p
+            end
         end
         i += stride
     end
 
-    # Warp reduction via subgroup_max + subgroup_shuffle for winning index
-    wmax = Lava.subgroup_max(best_v)
-    hit = best_v == wmax
-    # Break exact ties deterministically by smallest index:
-    cand_i = hit ? best_i : typemax(Int32)
-    win_i = Lava.subgroup_min(cand_i)
+    b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf = _lfm_sub_stats_reduce(
+        b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf,
+    )
     if lane == 0
+        fb = wid * 5
+        ib = wid * 3
         @inbounds begin
-            sval[wid + 1] = wmax
-            sidx[wid + 1] = win_i
+            sf[fb + 1] = b1v; sf[fb + 2] = b2v; sf[fb + 3] = m_loc; sf[fb + 4] = l_loc; sf[fb + 5] = u_loc
+            si[ib + 1] = b1i; si[ib + 2] = b2i; si[ib + 3] = nf
         end
     end
     @synchronize()
 
     if wid == 0
-        bv = lane < 8 ? (@inbounds sval[lane + 1]) : -Inf32
-        bi = lane < 8 ? (@inbounds sidx[lane + 1]) : typemax(Int32)
-        gmax = Lava.subgroup_max(bv)
-        gi = Lava.subgroup_min(bv == gmax ? bi : typemax(Int32))
+        ok = lane < 8
+        fb = lane * 5
+        ib = lane * 3
+        b1v = ok ? (@inbounds sf[fb + 1]) : -Inf32
+        b2v = ok ? (@inbounds sf[fb + 2]) : -Inf32
+        m_loc = ok ? (@inbounds sf[fb + 3]) : -Inf32
+        l_loc = ok ? (@inbounds sf[fb + 4]) : 0.0f0
+        u_loc = ok ? (@inbounds sf[fb + 5]) : 0.0f0
+        b1i = ok ? (@inbounds si[ib + 1]) : typemax(Int32)
+        b2i = ok ? (@inbounds si[ib + 2]) : typemax(Int32)
+        nf = ok ? (@inbounds si[ib + 3]) : Int32(0)
+
+        b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf = _lfm_sub_stats_reduce(
+            b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf,
+        )
         if lane == 0
             @inbounds begin
-                part_val[ch, t] = gmax
-                part_idx[ch, t] = gi
+                part_val[1, ch, t] = b1v
+                part_val[2, ch, t] = b2v
+                part_val[3, ch, t] = m_loc
+                part_val[4, ch, t] = l_loc
+                part_val[5, ch, t] = u_loc
+                part_idx[1, ch, t] = b1i
+                part_idx[2, ch, t] = b2i
+                part_idx[3, ch, t] = nf
             end
         end
     end
@@ -702,34 +833,68 @@ end
     @Const(part_idx),
     nchunks::Int,
     out_off::Int,
+    stats_off::Int,
 )
     tl = @index(Local, Linear) # 1..256
     t = @index(Group, Linear)
     wid = (tl - 1) >> 5
     lane = (tl - 1) & 31
-    sval = @localmem Float32 (8,)
-    sidx = @localmem Int32 (8,)
+    sf = @localmem Float32 (40,)
+    si = @localmem Int32 (24,)
 
-    bv = tl <= nchunks ? (@inbounds part_val[tl, t]) : -Inf32
-    bi = tl <= nchunks ? (@inbounds part_idx[tl, t]) : typemax(Int32)
-    wmax = Lava.subgroup_max(bv)
-    win_i = Lava.subgroup_min(bv == wmax ? bi : typemax(Int32))
+    ok = tl <= nchunks
+    @inbounds begin
+        b1v = ok ? part_val[1, tl, t] : -Inf32
+        b2v = ok ? part_val[2, tl, t] : -Inf32
+        m_loc = ok ? part_val[3, tl, t] : -Inf32
+        l_loc = ok ? part_val[4, tl, t] : 0.0f0
+        u_loc = ok ? part_val[5, tl, t] : 0.0f0
+        b1i = ok ? part_idx[1, tl, t] : typemax(Int32)
+        b2i = ok ? part_idx[2, tl, t] : typemax(Int32)
+        nf = ok ? part_idx[3, tl, t] : Int32(0)
+    end
+
+    b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf = _lfm_sub_stats_reduce(
+        b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf,
+    )
     if lane == 0
+        fb = wid * 5
+        ib = wid * 3
         @inbounds begin
-            sval[wid + 1] = wmax
-            sidx[wid + 1] = win_i
+            sf[fb + 1] = b1v; sf[fb + 2] = b2v; sf[fb + 3] = m_loc; sf[fb + 4] = l_loc; sf[fb + 5] = u_loc
+            si[ib + 1] = b1i; si[ib + 2] = b2i; si[ib + 3] = nf
         end
     end
     @synchronize()
 
     if wid == 0
-        fv = lane < 8 ? (@inbounds sval[lane + 1]) : -Inf32
-        fi = lane < 8 ? (@inbounds sidx[lane + 1]) : typemax(Int32)
-        gmax = Lava.subgroup_max(fv)
-        gi = Lava.subgroup_min(fv == gmax ? fi : typemax(Int32))
+        w_ok = lane < 8
+        fb = lane * 5
+        ib = lane * 3
+        b1v = w_ok ? (@inbounds sf[fb + 1]) : -Inf32
+        b2v = w_ok ? (@inbounds sf[fb + 2]) : -Inf32
+        m_loc = w_ok ? (@inbounds sf[fb + 3]) : -Inf32
+        l_loc = w_ok ? (@inbounds sf[fb + 4]) : 0.0f0
+        u_loc = w_ok ? (@inbounds sf[fb + 5]) : 0.0f0
+        b1i = w_ok ? (@inbounds si[ib + 1]) : typemax(Int32)
+        b2i = w_ok ? (@inbounds si[ib + 2]) : typemax(Int32)
+        nf = w_ok ? (@inbounds si[ib + 3]) : Int32(0)
+
+        b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf = _lfm_sub_stats_reduce(
+            b1v, b1i, b2v, b2i, m_loc, l_loc, u_loc, nf,
+        )
         if lane == 0
-            # Store 0-based token ID directly into BAR-mapped ctrl_buf!
-            @inbounds ctrl_buf[out_off + t] = gi - Int32(1)
+            ent = (nf == Int32(0) && l_loc > 0.0f0) ? max(0.0f0, log(l_loc) - u_loc / l_loc) : 0.0f0
+            soff = stats_off + (t - 1) * _LFM_FAST_STATS_STRIDE
+            @inbounds begin
+                ctrl_buf[out_off + t] = b1i - Int32(1)
+                ctrl_buf[soff + 1] = b1i - Int32(1)
+                ctrl_buf[soff + 2] = reinterpret(Int32, b1v)
+                ctrl_buf[soff + 3] = b2i - Int32(1)
+                ctrl_buf[soff + 4] = reinterpret(Int32, b2v)
+                ctrl_buf[soff + 5] = reinterpret(Int32, ent)
+                ctrl_buf[soff + 6] = nf
+            end
         end
     end
 end
@@ -759,9 +924,9 @@ mutable struct LavaLFMFastRunner{M, TN}
     ctrl_buf::Lava.LavaArray{Int32, 1}
     ctrl_ptr::Ptr{Int32}
 
-    # Device KV cache: (d_head, n_kv_heads, max_ctx) per attention layer (or nothing)
-    kc::Vector{Union{Nothing, Lava.LavaArray{Float32, 3}}}
-    vc::Vector{Union{Nothing, Lava.LavaArray{Float32, 3}}}
+    # Device KV cache: (d_head, n_kv_heads, max_ctx) Float16 per attention layer (or nothing)
+    kc::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
+    vc::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
     # ShortConv states + snapshots: (dim, width - 1) per conv layer (or nothing)
     hist::Vector{Union{Nothing, Lava.LavaArray{Float32, 2}}}
     hist_snap::Vector{Union{Nothing, Lava.LavaArray{Float32, 2}}}
@@ -801,8 +966,8 @@ mutable struct LavaLFMFastRunner{M, TN}
     mixed_buf::Lava.LavaArray{Float32, 1}
     logits_buf::Lava.LavaArray{Float32, 1}
     attn_part_buf::Lava.LavaArray{Float32, 4}
-    argmax_val::Lava.LavaArray{Float32, 2}
-    argmax_idx::Lava.LavaArray{Int32, 2}
+    argmax_val::Lava.LavaArray{Float32, 3}
+    argmax_idx::Lava.LavaArray{Int32, 3}
 
     # Captured graphs keyed by (T, with_head::Bool)
     captures::Dict{Tuple{Int, Bool}, Lava.CapturedSequence}
@@ -853,12 +1018,12 @@ function LavaLFMFastRunner(model, tensors; max_ctx::Int=2048)
     sandwich_norm = :sandwich_norm in spec.features
     n_layers = length(tensors.blocks)
 
-    ctrl_buf = Lava.LavaArray{Int32, 1}(undef, 64; unified=true)
+    ctrl_buf = Lava.LavaArray{Int32, 1}(undef, _LFM_FAST_CTRL_LEN; unified=true)
     ctrl_ptr = Ptr{Int32}(ctrl_buf.buf[].mapped_ptr + ctrl_buf.offset)
     ctrl_ptr != Ptr{Int32}(0) || error("LavaLFMFastRunner: BAR ctrl_buf not host-mapped")
 
-    kc = Union{Nothing, Lava.LavaArray{Float32, 3}}[nothing for _ in 1:n_layers]
-    vc = Union{Nothing, Lava.LavaArray{Float32, 3}}[nothing for _ in 1:n_layers]
+    kc = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:n_layers]
+    vc = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:n_layers]
     hist = Union{Nothing, Lava.LavaArray{Float32, 2}}[nothing for _ in 1:n_layers]
     hist_snap = Union{Nothing, Lava.LavaArray{Float32, 2}}[nothing for _ in 1:n_layers]
     conv_bcx = Union{Nothing, Lava.LavaArray{Float32, 2}}[nothing for _ in 1:n_layers]
@@ -895,8 +1060,8 @@ function LavaLFMFastRunner(model, tensors; max_ctx::Int=2048)
             hist_snap[bi] = Lava.zeros(Float32, dim, w - 1)
             conv_bcx[bi] = Lava.LavaArray{Float32, 2}(undef, 3 * dim, _LFM_FAST_MAX_T)
         else
-            kc[bi] = Lava.zeros(Float32, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
-            vc[bi] = Lava.zeros(Float32, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
+            kc[bi] = Lava.zeros(Float16, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
+            vc[bi] = Lava.zeros(Float16, d_head, n_kv_heads, max_ctx + _LFM_FAST_MAX_T)
             haskey(bt, :wq_norm) && (q_norm[bi] = _lfm_dev_f32(bt.wq_norm))
             haskey(bt, :wk_norm) && (k_norm[bi] = _lfm_dev_f32(bt.wk_norm))
             if haskey(bt, :wattn_head_gate)
@@ -939,8 +1104,8 @@ function LavaLFMFastRunner(model, tensors; max_ctx::Int=2048)
     mixed_buf = Lava.LavaArray{Float32, 1}(undef, dim * Tmax)
     logits_buf = Lava.LavaArray{Float32, 1}(undef, vocab * Tmax)
     attn_part_buf = Lava.LavaArray{Float32, 4}(undef, _LFM_FAST_ATTN_SPLITS, n_heads, Tmax, d_head + 2)
-    argmax_val = Lava.LavaArray{Float32, 2}(undef, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
-    argmax_idx = Lava.LavaArray{Int32, 2}(undef, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
+    argmax_val = Lava.LavaArray{Float32, 3}(undef, 5, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
+    argmax_idx = Lava.LavaArray{Int32, 3}(undef, 3, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
 
     return LavaLFMFastRunner{typeof(model), typeof(tensors)}(
         model, tensors, dim, ff_dim, n_heads, n_kv_heads, d_head, group, vocab, max_ctx,
@@ -1009,8 +1174,8 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
     mixed_nt = drv(Float32, r.mixed_buf, (r.dim, T), 0)
     logits_nt = drv(Float32, r.logits_buf, (r.vocab, T), 0)
     part4 = drv(Float32, r.attn_part_buf, (_LFM_FAST_ATTN_SPLITS, r.n_heads, T, r.d_head + 2), 0)
-    aval = drv(Float32, r.argmax_val, (_LFM_FAST_ARGMAX_CHUNKS, T), 0)
-    aidx = drv(Int32, r.argmax_idx, (_LFM_FAST_ARGMAX_CHUNKS, T), 0)
+    aval = drv(Float32, r.argmax_val, (5, _LFM_FAST_ARGMAX_CHUNKS, T), 0)
+    aidx = drv(Int32, r.argmax_idx, (3, _LFM_FAST_ARGMAX_CHUNKS, T), 0)
 
     # 1. Token embedding lookup (device-resident quant kernel reading ctrl_buf[CTRL_IN..])
     emb = r.emb_quant
@@ -1025,14 +1190,17 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
     nh_tot = r.n_heads + r.n_kv_heads
     nsplit = _LFM_FAST_ATTN_SPLITS
     scale_attn = Float32(1 / sqrt(r.d_head))
+    normed_ready = false
 
     for bi in 1:r.n_layers
         bt = r.tensors.blocks[bi]
-        # Pre-mixer RMSNorm
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.attn_rms[bi], r.dim, T, r.eps;
-            ndrange=T * 256, workgroupsize=(256,),
-        )
+        # Pre-mixer RMSNorm (elided when fused into previous FFN residual add)
+        if !normed_ready
+            _lfm_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, r.attn_rms[bi], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+        end
 
         if r.hist[bi] !== nothing
             bcx_nt = drv(Float32, r.conv_bcx[bi], (3 * r.dim, T), 0)
@@ -1079,15 +1247,18 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
                 h_nt, sub_nt, r.attn_post_rms[bi], r.dim, T, r.eps;
                 ndrange=T * 256, workgroupsize=(256,),
             )
+            _lfm_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, r.ffn_rms[bi], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
         else
-            _lfm_add_nt_kernel!(be)(h_nt, sub_nt, r.dim * T; ndrange=r.dim * T, workgroupsize=(256,))
+            _lfm_add_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, sub_nt, r.ffn_rms[bi], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
         end
 
-        # FFN block: RMSNorm -> fused GateUpSwiGLU (or fallback) -> Down -> PostNormAdd
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.ffn_rms[bi], r.dim, T, r.eps;
-            ndrange=T * 256, workgroupsize=(256,),
-        )
+        # FFN block: fused GateUpSwiGLU (or fallback) -> Down -> PostNormAdd / fused next-norm
         wgs = bt.wgate.storage; wus = bt.wup.storage
         if wgs isa LavaBlockQuant && wus isa LavaBlockQuant &&
            _lqf_gateup_swiglu_nt!(act_nt, normed_nt, wgs, wus)
@@ -1108,18 +1279,34 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
                 h_nt, sub_nt, r.ffn_post_rms[bi], r.dim, T, r.eps;
                 ndrange=T * 256, workgroupsize=(256,),
             )
+            normed_ready = false
+        elseif bi < r.n_layers
+            _lfm_add_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, sub_nt, r.attn_rms[bi + 1], r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+            normed_ready = true
+        elseif with_head && r.final_rms !== nothing
+            _lfm_add_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, sub_nt, r.final_rms, r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+            normed_ready = true
         else
             _lfm_add_nt_kernel!(be)(h_nt, sub_nt, r.dim * T; ndrange=r.dim * T, workgroupsize=(256,))
+            normed_ready = false
         end
     end
 
     with_head || return nothing
 
     if r.final_rms !== nothing
-        _lfm_rmsnorm_nt_kernel!(be)(
-            normed_nt, h_nt, r.final_rms, r.dim, T, r.eps;
-            ndrange=T * 256, workgroupsize=(256,),
-        )
+        if !normed_ready
+            _lfm_rmsnorm_nt_kernel!(be)(
+                normed_nt, h_nt, r.final_rms, r.dim, T, r.eps;
+                ndrange=T * 256, workgroupsize=(256,),
+            )
+        end
         _lfm_linear_nt!(logits_nt, normed_nt, r.tensors.lm_head)
     else
         _lfm_linear_nt!(logits_nt, h_nt, r.tensors.lm_head)
@@ -1130,7 +1317,7 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
         ndrange=_LFM_FAST_ARGMAX_CHUNKS * T * 256, workgroupsize=(256,),
     )
     _lfm_argmax_stage2_kernel!(be)(
-        r.ctrl_buf, aval, aidx, _LFM_FAST_ARGMAX_CHUNKS, _LFM_FAST_CTRL_OUT - 1;
+        r.ctrl_buf, aval, aidx, _LFM_FAST_ARGMAX_CHUNKS, _LFM_FAST_CTRL_OUT - 1, _LFM_FAST_CTRL_STATS - 1;
         ndrange=T * 256, workgroupsize=(256,),
     )
     return nothing
@@ -1267,4 +1454,163 @@ function fast_prefill!(r::LavaLFMFastRunner, prompt_toks::AbstractVector{Int})
     end
     # Final prompt token computes first predicted token
     return fast_step!(r, prompt_toks[n]; with_head=true)
+end
+
+# ---------------------------------------------------------------------------
+# 8. 24 B BAR Logit Stats + Device-Resident vkCmdCopyBuffer Prefix Snapshots
+# ---------------------------------------------------------------------------
+
+struct FastLogitStats
+    arg1_id::Int32
+    v1::Float32
+    arg2_id::Int32
+    v2::Float32
+    entropy::Float32
+    nonfinite::Bool
+end
+
+@inline function _fast_read_stats(r, t::Int=1)::FastLogitStats
+    soff = _LFM_FAST_CTRL_STATS + (t - 1) * _LFM_FAST_STATS_STRIDE
+    a1 = unsafe_load(r.ctrl_ptr, soff)
+    v1 = reinterpret(Float32, unsafe_load(r.ctrl_ptr, soff + 1))
+    a2 = unsafe_load(r.ctrl_ptr, soff + 2)
+    v2 = reinterpret(Float32, unsafe_load(r.ctrl_ptr, soff + 3))
+    ent = reinterpret(Float32, unsafe_load(r.ctrl_ptr, soff + 4))
+    nf = unsafe_load(r.ctrl_ptr, soff + 5) != Int32(0)
+    return FastLogitStats(a1, v1, a2, v2, ent, nf)
+end
+
+function fast_step_stats!(r, tok::Int)::FastLogitStats
+    seq = _lfm_get_capture!(r, 1, true)
+    _lfm_run_capture!(r, seq, (tok,), true)
+    r.pos += 1
+    return _fast_read_stats(r, 1)
+end
+
+function fast_download_logits!(host_logits::Vector{Float32}, r, t::Int=1)
+    n = r.vocab
+    length(host_logits) >= n || throw(DimensionMismatch("host_logits length $(length(host_logits)) < $n"))
+    off_bytes = r.logits_buf.offset + (t - 1) * n * sizeof(Float32)
+    GC.@preserve host_logits Lava.copy_buffer!(
+        :download,
+        r.logits_buf.buf[],
+        Ptr{UInt8}(pointer(host_logits)),
+        n * sizeof(Float32);
+        offset=off_bytes,
+    )
+    return host_logits
+end
+
+struct FastDeviceSnapshot
+    prefix_len::Int
+    prefix_ids::Vector{Int}
+    kc_snaps::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
+    vc_snaps::Vector{Union{Nothing, Lava.LavaArray{Float16, 3}}}
+    hist_snaps::Vector{Union{Nothing, Lava.LavaArray{Float32, 2}}}
+end
+
+function _fast_feed_headless!(r, toks::AbstractVector{Int})
+    n = length(toks)
+    i = 1
+    while i <= n - 15
+        seq = _lfm_get_capture!(r, 16, false)
+        _lfm_run_capture!(r, seq, @view(toks[i:(i + 15)]), false)
+        r.pos += 16
+        i += 16
+    end
+    while i <= n - 7
+        seq = _lfm_get_capture!(r, 8, false)
+        _lfm_run_capture!(r, seq, @view(toks[i:(i + 7)]), false)
+        r.pos += 8
+        i += 8
+    end
+    while i <= n - 3
+        seq = _lfm_get_capture!(r, 4, false)
+        _lfm_run_capture!(r, seq, @view(toks[i:(i + 3)]), false)
+        r.pos += 4
+        i += 4
+    end
+    while i <= n
+        fast_step!(r, toks[i]; with_head=false)
+        i += 1
+    end
+    return nothing
+end
+
+function capture_device_prefix(r, prefix_toks::AbstractVector{Int})::FastDeviceSnapshot
+    plen = length(prefix_toks)
+    reset!(r)
+    plen > 0 && _fast_feed_headless!(r, prefix_toks)
+    kc_s = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:r.n_layers]
+    vc_s = Union{Nothing, Lava.LavaArray{Float16, 3}}[nothing for _ in 1:r.n_layers]
+    h_s = Union{Nothing, Lava.LavaArray{Float32, 2}}[nothing for _ in 1:r.n_layers]
+    has_hist = hasproperty(r, :hist) && !isempty(r.hist)
+    kv_elems = r.d_head * r.n_kv_heads * plen
+    for bi in 1:r.n_layers
+        kdev = r.kc[bi]
+        vdev = r.vc[bi]
+        if kdev !== nothing && vdev !== nothing && plen > 0
+            ks = Lava.LavaArray{Float16, 3}(undef, r.d_head, r.n_kv_heads, plen)
+            vs = Lava.LavaArray{Float16, 3}(undef, r.d_head, r.n_kv_heads, plen)
+            copyto!(ks, 1, kdev, 1, kv_elems)
+            copyto!(vs, 1, vdev, 1, kv_elems)
+            kc_s[bi] = ks
+            vc_s[bi] = vs
+        end
+        hd = has_hist && bi <= length(r.hist) ? r.hist[bi] : nothing
+        if hd !== nothing
+            hs = Lava.LavaArray{Float32, 2}(undef, size(hd)...)
+            copyto!(hs, 1, hd, 1, length(hd))
+            h_s[bi] = hs
+        end
+    end
+    bq = Lava.vk_context().default_bq
+    Lava.flush!(bq, bq.device)
+    return FastDeviceSnapshot(plen, Vector{Int}(prefix_toks), kc_s, vc_s, h_s)
+end
+
+function restore_device_prefix!(r, snap::Union{Nothing, FastDeviceSnapshot})
+    if snap === nothing || snap.prefix_len == 0
+        reset!(r)
+        return nothing
+    end
+    plen = snap.prefix_len
+    has_hist = hasproperty(r, :hist) && !isempty(r.hist)
+    kv_elems = r.d_head * r.n_kv_heads * plen
+    for bi in 1:r.n_layers
+        ks = snap.kc_snaps[bi]
+        vs = snap.vc_snaps[bi]
+        kdev = r.kc[bi]
+        vdev = r.vc[bi]
+        if ks !== nothing && vs !== nothing && kdev !== nothing && vdev !== nothing
+            copyto!(kdev, 1, ks, 1, kv_elems)
+            copyto!(vdev, 1, vs, 1, kv_elems)
+        end
+        hs = snap.hist_snaps[bi]
+        hd = has_hist && bi <= length(r.hist) ? r.hist[bi] : nothing
+        if hs !== nothing && hd !== nothing
+            copyto!(hd, 1, hs, 1, length(hd))
+        elseif hd !== nothing
+            fill!(hd, 0.0f0)
+        end
+    end
+    r.pos = plen
+    return nothing
+end
+
+function free_device_prefix!(snap::Union{Nothing, FastDeviceSnapshot})
+    snap === nothing && return nothing
+    for x in snap.kc_snaps
+        x !== nothing && Lava.unsafe_free!(x)
+    end
+    for x in snap.vc_snaps
+        x !== nothing && Lava.unsafe_free!(x)
+    end
+    for x in snap.hist_snaps
+        x !== nothing && Lava.unsafe_free!(x)
+    end
+    empty!(snap.kc_snaps)
+    empty!(snap.vc_snaps)
+    empty!(snap.hist_snaps)
+    return nothing
 end

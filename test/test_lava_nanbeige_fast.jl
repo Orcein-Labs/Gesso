@@ -42,6 +42,19 @@ else
         return _lnf_inf.QuantMatrix(data, 0, gtype, k, nrows, rb, Int64(bvals))
     end
 
+    mutable struct _LnfCaptureSampler
+        first_logits::Vector{Float32}
+        taken::Bool
+    end
+    function _lnf_inf._sample_id(s::_LnfCaptureSampler, logits_row)
+        hv = Float32.(Array(logits_row))
+        if !s.taken
+            s.first_logits = hv
+            s.taken = true
+        end
+        return argmax(hv) - 1
+    end
+
     @testset "LavaNanbeigeFastRunner: looped Q4_K/Q6_K synthetic parity & verify window" begin
         rng = MersenneTwister(2029)
         n_phys = 2
@@ -123,16 +136,18 @@ else
 
         prompt = [1, 7, 13, 4, 29, 2, 18, 9, 11, 5, 22, 3, 14]
         ngen = 12
-        ref_logits, ref_gen = withenv("GESSO_LAVA_CPU_ORDER_QUANT" => "0", "GESSO_KV_FORMAT" => "f32") do
-            rl = _lnf_inf.reference_prefill(model, t_dev, prompt; backend=_lnf_lava, eps=spec.rms_norm_eps)
+        ref_sampler = _LnfCaptureSampler(Float32[], false)
+        ref_gen = withenv("GESSO_LAVA_CPU_ORDER_QUANT" => "0", "GESSO_KV_FORMAT" => "f16") do
             st = _lnf_inf.GenerateState(64)
             ro = _lnf_inf.reference_generate(
                 model, t_dev, prompt;
-                backend=_lnf_lava, state=st, max_new_tokens=ngen, eos_ids=(), eps=spec.rms_norm_eps,
+                backend=_lnf_lava, state=st, max_new_tokens=ngen, eos_ids=(),
+                sampler=ref_sampler, eps=spec.rms_norm_eps,
             )
             close(st)
-            return rl, ro[(length(prompt) + 1):end]
+            return ro[(length(prompt) + 1):end]
         end
+        ref_vec = ref_sampler.first_logits
 
         r = _lnf_ext.LavaNanbeigeFastRunner(model, t_dev; max_ctx=64)
         try
@@ -144,7 +159,6 @@ else
             t1_gen = Int[]
             tok = _lnf_ext.fast_step!(r, prompt[end]; with_head=true)
             fast_logits = Array(@view(r.logits_buf[1:vocab]))
-            ref_vec = vec(Float32.(Array(@view(ref_logits[:, end:end]))))
             tol = Float32(1.0e-4 * max(1.0, maximum(abs, ref_vec)))
             @test maximum(abs.(ref_vec .- fast_logits)) <= max(tol, 1.0f-3)
             push!(t1_gen, tok)
@@ -175,6 +189,56 @@ else
             _, acc_bad, corr = _lnf_ext.fast_verify_window!(r, bad)
             @test acc_bad == 3
             @test corr == t1_gen[4]
+
+            # 24 B BAR stats reduction (top-1, top-2, online entropy, finite flag)
+            _lnf_ext.fast_prefill!(r, prompt[1:(end - 1)])
+            st_gpu = _lnf_ext.fast_step_stats!(r, prompt[end])
+            @test st_gpu.arg1_id == Int32(t1_gen[1])
+            @test !st_gpu.nonfinite
+            hl = Vector{Float32}(undef, vocab)
+            _lnf_ext.fast_download_logits!(hl, r, 1)
+            perm = sortperm(hl; rev=true)
+            @test st_gpu.arg1_id == Int32(perm[1] - 1)
+            @test st_gpu.arg2_id == Int32(perm[2] - 1)
+            @test isapprox(st_gpu.v1, hl[perm[1]]; atol=1.0f-5, rtol=1.0f-5)
+            @test isapprox(st_gpu.v2, hl[perm[2]]; atol=1.0f-5, rtol=1.0f-5)
+            mx = hl[perm[1]]
+            exps = exp.(hl .- mx)
+            z = sum(exps)
+            ref_ent = max(0.0f0, log(z) - sum(exps .* (hl .- mx)) / z)
+            @test isapprox(st_gpu.entropy, ref_ent; atol=1.0f-5, rtol=1.0f-5)
+
+            # Nonfinite detection on raw GPU stats kernels
+            be = Lava.KernelAbstractions.get_backend(r.logits_buf)
+            drv = Lava.GPUArrays.derive
+            copyto!(r.logits_buf, 1, Float32[i == 17 ? NaN32 : Float32(-0.1 * i) for i in 1:vocab], 1, vocab)
+            aval = drv(Float32, r.argmax_val, (5, _lnf_ext._LFM_FAST_ARGMAX_CHUNKS, 1), 0)
+            aidx = drv(Int32, r.argmax_idx, (3, _lnf_ext._LFM_FAST_ARGMAX_CHUNKS, 1), 0)
+            lnt = drv(Float32, r.logits_buf, (vocab, 1), 0)
+            _lnf_ext._lfm_argmax_stage1_kernel!(be)(aval, aidx, lnt, vocab, _lnf_ext._LFM_FAST_ARGMAX_CHUNKS;
+                ndrange=_lnf_ext._LFM_FAST_ARGMAX_CHUNKS * 256, workgroupsize=(256,))
+            _lnf_ext._lfm_argmax_stage2_kernel!(be)(r.ctrl_buf, aval, aidx, _lnf_ext._LFM_FAST_ARGMAX_CHUNKS,
+                _lnf_ext._LFM_FAST_CTRL_OUT - 1, _lnf_ext._LFM_FAST_CTRL_STATS - 1;
+                ndrange=256, workgroupsize=(256,))
+            Lava.flush!(Lava.vk_context().default_bq, Lava.vk_context().default_bq.device)
+            @test _lnf_ext._fast_read_stats(r, 1).nonfinite == true
+
+            # Device-resident vkCmdCopyBuffer prefix snapshot & restore
+            prefix = prompt[1:6]
+            snap = _lnf_ext.capture_device_prefix(r, prefix)
+            try
+                _lnf_ext.restore_device_prefix!(r, snap)
+                for ptok in @view(prompt[7:(end - 1)])
+                    _lnf_ext.fast_step!(r, ptok; with_head=false)
+                end
+                snap_gen = Int[_lnf_ext.fast_step!(r, prompt[end]; with_head=true)]
+                for _ in 2:ngen
+                    push!(snap_gen, _lnf_ext.fast_step!(r, snap_gen[end]; with_head=true))
+                end
+                @test snap_gen == t1_gen
+            finally
+                _lnf_ext.free_device_prefix!(snap)
+            end
         finally
             seen = Base.IdSet{Any}()
             for x in (
