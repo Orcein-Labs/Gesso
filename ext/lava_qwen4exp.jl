@@ -1351,7 +1351,12 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
         run_shexp()
         Lava.submit!(KALava().dispatch_bq)
         moe_h = zeros(Float32, T, NE)
-        Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+        if T <= _lhot_max_tokens() && ge isa Gesso.Inference.GgufQuantSlice &&
+           ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice
+            Gesso.Inference._q4x_moe_f32!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+        else
+            Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+        end
         _lava_host_hold!()
         GC.@preserve moe_h Lava.copy_buffer!(
             :upload, moe_miss.buf[], Ptr{UInt8}(pointer(moe_h)), T * NE * 4;

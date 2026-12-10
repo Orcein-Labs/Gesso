@@ -534,4 +534,68 @@ else
             _lq4_print(worst)
         end
     end
+
+    @testset "GESSO_DISABLE=hot_experts T=1 vs T=8 IQ3_XXS & F32 parity" begin
+        rng = MersenneTwister(20261212)
+        kv = _q4x_toy_kv()
+        kv["qwen4exp.block_count"] = 1
+        kv["qwen4exp.embedding_length"] = 256
+        kv["qwen4exp.expert_count"] = 4
+        kv["qwen4exp.expert_used_count"] = 2
+        kv["qwen4exp.expert_feed_forward_length"] = 256
+        kv["qwen4exp.expert_shared_feed_forward_length"] = 256
+        kv["qwen4exp.ple.layers"] = Int[]
+        cfg = _lq4_inf.qwen4exp_config(kv)
+        NE, FF, NEXP = cfg.n_embd, 256, cfg.n_exp
+        ty = _lq4_inf.GGML_TYPE_IQ3_XXS
+        bsz = _lq4_inf._iq_block_bytes(ty)
+        function mk_iq3xxs(ne0, ne1)
+            bpe = div(ne0, 256) * ne1 * bsz
+            raw = rand(rng, UInt8, NEXP * bpe)
+            for blk in 0:(NEXP*div(ne0, 256)*ne1-1)
+                bits = reinterpret(UInt16, Float16(0.002f0))
+                raw[blk*bsz+1] = UInt8(bits & 0xff)
+                raw[blk*bsz+2] = UInt8(bits >> 8)
+            end
+            return _lq4_inf.GgufQuantSlice(raw, 0, ty, NEXP, ne0, ne1, bpe, Int64(256))
+        end
+        cache = Dict{String,Any}(
+            "blk.0.ffn_gate_inp.weight" => 0.2f0 .* randn(rng, Float32, NEXP, NE),
+            "blk.0.ffn_gate_exps.weight" => mk_iq3xxs(NE, FF),
+            "blk.0.ffn_up_exps.weight" => mk_iq3xxs(NE, FF),
+            "blk.0.ffn_down_exps.weight" => mk_iq3xxs(FF, NE),
+            "blk.0.ffn_gate_shexp.weight" => 0.05f0 .* randn(rng, Float32, FF, NE),
+            "blk.0.ffn_up_shexp.weight" => 0.05f0 .* randn(rng, Float32, FF, NE),
+            "blk.0.ffn_down_shexp.weight" => 0.05f0 .* randn(rng, Float32, NE, FF),
+            "blk.0.ffn_gate_inp_shexp.weight" => 0.1f0 .* randn(rng, Float32, NE),
+        )
+        m = _lq4_inf.Qwen4expModel(cfg, Dict{String, Tuple{Any, _lq4_inf.GgufTensorInfo}}(), cache)
+        dm = _lq4_inf.qwen4exp_device(_lq4_lava, m)
+        xh = randn(rng, Float32, 8, NE) .* 0.1f0
+
+        y_cpu_1, y_cpu_8 = withenv("GESSO_DISABLE" => "hot_experts") do
+            @test !_lq4_ext._q4x_lhot_enabled()
+            o1 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh[1:1, :]), nothing))
+            o8 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+            o1, o8
+        end
+        @test maximum(abs, y_cpu_8[1, :] .- y_cpu_1[1, :]) < 1.0e-4
+
+        # Red control: mutating row 1 input exceeds tolerance
+        xh_bad = copy(xh); xh_bad[1, 1] += 1.0f0
+        y_bad = withenv("GESSO_DISABLE" => "hot_experts") do
+            Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh_bad[1:1, :]), nothing))
+        end
+        @test maximum(abs, y_bad[1, :] .- y_cpu_1[1, :]) > 1.0e-4
+
+        # Hot-experts GPU (cold/mixed and warm/hits) vs CPU F32 parity (< 1e-4)
+        _lq4_ext.release_lava_hot_experts!()
+        y_hot_1 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh[1:1, :]), nothing))
+        y_hot_8 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+        y_hot_8_warm = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+        @test maximum(abs, y_hot_1[1, :] .- y_cpu_1[1, :]) < 1.0e-4
+        @test maximum(abs, y_hot_8 .- y_cpu_8) < 1.0e-4
+        @test maximum(abs, y_hot_8_warm .- y_cpu_8) < 1.0e-4
+        _lq4_ext.release_lava_hot_experts!()
+    end
 end

@@ -478,7 +478,7 @@ function _lhot_host_decode!(y, xh, router, gate, up, down, n_used::Int)
     yrow = zeros(Float32, h)
     xf = Float32[xh[1, i] for i in 1:h]
     if I._moe_route_token!(experts, wts, 1, xh, router, logits, order, n_used)
-        I._moe_host_experts_auto!(yrow, xf, view(experts, :, 1), view(wts, :, 1), n_used, gate, up, down)
+        I._moe_host_experts_f32!(yrow, xf, view(experts, :, 1), view(wts, :, 1), n_used, gate, up, down)
     end
     copyto!(y, 1, yrow, 1, h)
     return y
@@ -690,7 +690,7 @@ function _lhot_moe_decode!(y, x, xh, router, gate, up, down, n_used::Int)
         @inbounds for i in 1:h
             hot.xf[i] = xh[1, i]
         end
-        I._moe_host_experts_auto!(
+        I._moe_host_experts_f32!(
             hot.yrow,
             hot.xf,
             view(hot.miss_e, 1:nm),
@@ -735,8 +735,7 @@ function _lhot_wants_window_t(T::Int, gate, up, down, nlayers::Int; max_tokens::
     I = Gesso.Inference
     1 <= T <= max_tokens || return false
     (gate isa I.GgufQuantSlice && up isa I.GgufQuantSlice && down isa I.GgufQuantSlice) || return false
-    if T > 1 && !(I._moe_host_batchable(gate, up, down, gate.ne0, gate.ne1) ||
-                  I._moe_host_prefill_ok(gate, up, down, gate.ne0, gate.ne1))
+    if T > 1 && !I._moe_host_f32_ok(gate, up, down, gate.ne0, gate.ne1)
         return false
     end
     return _lhot_layer!(gate, up, down, nlayers).nslots > 0
@@ -825,7 +824,7 @@ function _lhot_fill_batch!(hot::_LavaHotLayer, slots::Vector{Int}, es::Vector{In
     end
     I = Gesso.Inference
     bq = (pg_m.ctx::Lava.VkContext).default_bq
-    bq.active_batch !== nothing && Lava.flush!(bq, bq.device)
+    (bq.active_batch !== nothing || !isempty(bq.in_flight)) && Lava.flush!(bq, bq.device)
     bg, bu, bd = hot.pg.bytes_per_expert, hot.pu.bytes_per_expert, hot.pd.bytes_per_expert
     bpe_tot = bg + bu + bd
     per = max(1, (16 << 20) ÷ max(1, bpe_tot))
@@ -873,13 +872,16 @@ function _lhot_plan_window!(hot::_LavaHotLayer, ws::_LhotWinScratch, T::Int, n_u
     for _ in 1:npass
         best = 0
         bs = -1.0f0
-        @inbounds for t in 1:T, k in 1:n_used
-            e = picks[k, t]
-            e > 0 && hot.slot_of[e] == 0 || continue
-            v = _lhot_score(hot, e)
-            if v > bs
-                best = e
-                bs = v
+        @inbounds for t in 1:T
+            ws.live[t] || continue
+            for k in 1:n_used
+                e = picks[k, t]
+                e > 0 && hot.slot_of[e] == 0 || continue
+                v = _lhot_score(hot, e)
+                if v > bs
+                    best = e
+                    bs = v
+                end
             end
         end
         best == 0 && break
@@ -1929,7 +1931,7 @@ function _lhot_moe_window!(
             @inbounds for i in 1:h
                 hot.xf[i] = xh_use[1, i]
             end
-            I._moe_host_experts_auto!(
+            I._moe_host_experts_f32!(
                 hot.yrow, hot.xf, view(hot.miss_e, 1:nm1), view(hot.miss_w, 1:nm1),
                 nm1, gate, up, down,
             )
@@ -1938,8 +1940,7 @@ function _lhot_moe_window!(
                 :upload, miss_gpu.buf[], Ptr{UInt8}(pointer(hot.yrow)), h * 4;
                 offset=miss_gpu.offset,
             )
-        elseif nm_picks > 4 && (I._moe_host_batchable(gate, up, down, h, gate.ne1) ||
-                                I._moe_host_prefill_ok(gate, up, down, h, gate.ne1))
+        elseif nm_picks > 4 && I._moe_host_f32_ok(gate, up, down, h, gate.ne1)
             miss_mat = get!(() -> Matrix{Float32}(undef, T, h), ws.miss_y, T)
             size(miss_mat, 2) == h || (miss_mat = ws.miss_y[T] = Matrix{Float32}(undef, T, h))
             ex_exact = get!(() -> Matrix{Int}(undef, n_used, T), ws.ex_buf, (n_used, T))
@@ -1948,7 +1949,7 @@ function _lhot_moe_window!(
             copyto!(ex_exact, experts)
             copyto!(wt_exact, wts)
             copyto!(lv_vec, view(ws.live, 1:T))
-            I._moe_host_prefill!(
+            I._moe_host_prefill_f32!(
                 miss_mat, xh_use, ex_exact, wt_exact, lv_vec, n_exp, gate, up, down;
                 cpu=ws.cpu_mask,
             )
@@ -1976,7 +1977,7 @@ function _lhot_moe_window!(
                     hot.xf[i] = xh_use[t, i]
                 end
                 fill!(hot.yrow, 0.0f0)
-                I._moe_host_experts_auto!(
+                I._moe_host_experts_f32!(
                     hot.yrow, hot.xf, view(hot.miss_e, 1:nm_t), view(hot.miss_w, 1:nm_t),
                     nm_t, gate, up, down,
                 )

@@ -666,4 +666,125 @@ else
             end
         end
     end
+
+    function _hot_rand_iq_bank(rng, ty::Int32, nexp::Int, ne0::Int, ne1::Int)
+        bsz = _HOT_INF._iq_block_bytes(ty)
+        nb = div(ne0, 256)
+        bpe = nb * ne1 * bsz
+        raw = rand(rng, UInt8, nexp * bpe)
+        for blk in 0:(nexp*nb*ne1-1)
+            if ty == _HOT_INF.GGML_TYPE_IQ1_M
+                _HOT_INF._iq1m_write_scale!(raw, blk * bsz, 0.003f0)
+            else
+                bits = reinterpret(UInt16, Float16(0.002f0))
+                raw[blk*bsz+1] = UInt8(bits & 0xff)
+                raw[blk*bsz+2] = UInt8(bits >> 8)
+            end
+        end
+        return _HOT_INF.GgufQuantSlice(raw, 0, ty, nexp, ne0, ne1, bpe, Int64(256))
+    end
+
+    @testset "windowed 6 Qwen4 IQ formats (T = 1, 4, 8) + GPU-hit vs CPU-miss F32 parity" begin
+        rngiq = MersenneTwister(20261211)
+        hq, ffq, nexp_q, nused_q = 512, 256, 6, 3
+        iq_types = (
+            ("IQ3_S", _HOT_INF.GGML_TYPE_IQ3_S),
+            ("IQ2_S", _HOT_INF.GGML_TYPE_IQ2_S),
+            ("IQ2_XXS", _HOT_INF.GGML_TYPE_IQ2_XXS),
+            ("IQ2_XS", _HOT_INF.GGML_TYPE_IQ2_XS),
+            ("IQ3_XXS", _HOT_INF.GGML_TYPE_IQ3_XXS),
+            ("IQ1_M", _HOT_INF.GGML_TYPE_IQ1_M),
+        )
+        for (name, ty) in iq_types
+            @testset "$name windowed T=1,4,8 & F32 parity" begin
+                qgate = _hot_rand_iq_bank(rngiq, ty, nexp_q, hq, ffq)
+                qup = _hot_rand_iq_bank(rngiq, ty, nexp_q, hq, ffq)
+                qdown = _hot_rand_iq_bank(rngiq, ty, nexp_q, ffq, hq)
+                @test _HOT_EXT._lhot_eligible(qgate, qup, qdown)
+                Rq = randn(rngiq, Float32, nexp_q, hq) .* 0.4f0
+                _hot_with(16) do
+                    layer = _HOT_EXT._lhot_layer!(qgate, qup, qdown, 0)
+                    @test layer.nslots == nexp_q
+                    for e in 1:nexp_q
+                        _HOT_EXT._lhot_fill!(layer, e, e)
+                        layer.slot_of[e] = e
+                        layer.expert_in[e] = e
+                    end
+                    layer.free = Int[]
+                    # 1. All-hits GPU parity across T = 1, 4, 8 + GPU vs CPU F32 parity (< 1e-4).
+                    for T in (1, 4, 8)
+                        xh = randn(rngiq, Float32, T, hq) .* 0.1f0
+                        x = Lava.LavaArray{Float32}(xh)
+                        hg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                        mg = Lava.LavaArray{Float32}(zeros(Float32, T, hq))
+                        hh, hm = _HOT_EXT._lhot_moe_window!(hg, mg, x, xh, Rq, qgate, qup, qdown, nused_q)
+                        Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                        @test hh && !hm
+                        got_gpu = Array(hg)
+                        got_cpu_f32 = zeros(Float32, T, hq)
+                        _HOT_INF._q4x_moe_f32!(got_cpu_f32, xh, Rq, qgate, qup, qdown, nused_q)
+                        @test maximum(abs, got_gpu .- got_cpu_f32) < 1.0e-4
+
+                        ref = zeros(Float64, T, hq)
+                        experts = Matrix{Int}(undef, nused_q, T)
+                        wts = Matrix{Float32}(undef, nused_q, T)
+                        logits = Vector{Float32}(undef, nexp_q)
+                        order = Vector{Int}(undef, nexp_q)
+                        for t in 1:T
+                            _HOT_INF._moe_route_token!(experts, wts, t, xh, Rq, logits, order, nused_q) || continue
+                            xt = Float64.(xh[t, :])
+                            for k in 1:nused_q
+                                e = experts[k, t]
+                                Wg = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qgate, e))
+                                Wu = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qup, e))
+                                Wd = Float64.(_HOT_INF._gguf_dequant_expert_uncached(qdown, e))
+                                ref[t, :] .+= Float64(wts[k, t]) .* (Wd * ((Wg * xt ./ (1 .+ exp.(-(Wg * xt)))) .* (Wu * xt)))
+                            end
+                        end
+                        @test maximum(abs, Float64.(got_gpu) .- ref) <= _hot_tol(ref)
+                    end
+
+                    # 2. Mixed hits + CPU misses (F32 path) at T = 8 matches CPU F32 to < 1e-4.
+                    layer.slot_of[5] = 0
+                    layer.slot_of[6] = 0
+                    layer.expert_in[5] = 0
+                    layer.expert_in[6] = 0
+                    xh8 = randn(rngiq, Float32, 8, hq) .* 0.1f0
+                    x8 = Lava.LavaArray{Float32}(xh8)
+                    hg8 = Lava.LavaArray{Float32}(zeros(Float32, 8, hq))
+                    mg8 = Lava.LavaArray{Float32}(zeros(Float32, 8, hq))
+                    hh8, hm8 = _HOT_EXT._lhot_moe_window!(hg8, mg8, x8, xh8, Rq, qgate, qup, qdown, nused_q)
+                    Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                    got_mix = (hh8 ? Array(hg8) : zeros(Float32, 8, hq)) .+ (hm8 ? Array(mg8) : zeros(Float32, 8, hq))
+                    got_cpu_f32_8 = zeros(Float32, 8, hq)
+                    _HOT_INF._q4x_moe_f32!(got_cpu_f32_8, xh8, Rq, qgate, qup, qdown, nused_q)
+                    @test maximum(abs, got_mix .- got_cpu_f32_8) < 1.0e-4
+                end
+            end
+        end
+
+        @testset "_lhot_plan_window! skips dead tokens" begin
+            qgate = _hot_rand_iq_bank(rngiq, _HOT_INF.GGML_TYPE_IQ3_S, nexp_q, hq, ffq)
+            qup = _hot_rand_iq_bank(rngiq, _HOT_INF.GGML_TYPE_IQ3_S, nexp_q, hq, ffq)
+            qdown = _hot_rand_iq_bank(rngiq, _HOT_INF.GGML_TYPE_IQ3_S, nexp_q, ffq, hq)
+            _hot_with(8) do
+                layer = _HOT_EXT._lhot_layer!(qgate, qup, qdown, 0)
+                fill!(layer.slot_of, 0)
+                fill!(layer.expert_in, 0)
+                layer.free = collect(layer.nslots:-1:1)
+                layer.experts = Matrix{Int}(undef, nused_q, 2)
+                layer.experts[:, 1] .= [1, 2, 3]
+                layer.experts[:, 2] .= [4, 5, 6]
+                ws = _HOT_EXT._lhot_win_scratch(2, hq, nexp_q, layer.nslots, nused_q * 2)
+                fill!(view(ws.slot_uid, 1:layer.nslots), 0)
+                ws.live[1] = true
+                ws.live[2] = false
+                layer.score .= Float32[1, 1, 1, 100, 100, 100]
+                layer.seen .= fill(layer.t, nexp_q)
+                _HOT_EXT._lhot_plan_window!(layer, ws, 2, nused_q)
+                @test layer.slot_of[4] == 0 && layer.slot_of[5] == 0 && layer.slot_of[6] == 0
+                @test layer.slot_of[1] > 0 && layer.slot_of[2] > 0
+            end
+        end
+    end
 end
