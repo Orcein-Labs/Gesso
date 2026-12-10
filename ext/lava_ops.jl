@@ -1650,13 +1650,23 @@ function _lava_to_device(tensors)
         return _to_f32(s)
     end
     # tensors in the map carry (shape, storage); blocks are NAMED TUPLES of
-    # tensors, so their fields convert field-wise
+    # tensors, so their fields convert field-wise. Memoizing by storage identity
+    # ensures looped architectures share physical device tensors across passes
+    # without duplicating VRAM.
+    seen_st = Dict{Tuple{UInt, Bool}, Any}()
+    keep_refs = Any[]
     _conv_t(t; proj::Bool=false) = begin
         hasproperty(t, :storage) || return t         # mixer tags and other metadata
         t.storage === nothing && return t            # unset storage stays unset
+        key = (objectid(t.storage), proj)
+        cached = get(seen_st, key, nothing)
+        cached !== nothing && return cached
+        push!(keep_refs, t.storage)
         st =
             proj && t isa Gesso.ProjectionWeight ? _to_proj(t.storage) : _to_f32(t.storage)
-        typeof(t)(; shape=t.shape, storage=st)
+        res = typeof(t)(; shape=t.shape, storage=st)
+        seen_st[key] = res
+        return res
     end
     # Routed expert banks stay on the host (the CUDA moe_host_experts
     # split): a GGUF slab is never dequantized to device F32 here. The host

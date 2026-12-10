@@ -1217,6 +1217,15 @@ function _decode_window!(
             _sandwich_post!(cpu, Activation(; shape=size(subT), storage=subT), bt, :attn_post_rms, wl, eps, win_zl)
         end
         _window_ffn_block!(bt, hwin, subT, W, bufs, cpu, wl, win_zl; eps)
+        _maybe_loop_end_rms!(
+            cpu,
+            Activation(; shape=size(hwin), storage=hwin),
+            Activation(; shape=size(W.normed), storage=W.normed),
+            bt,
+            tensors,
+            wl,
+            eps,
+        )
         _window_tap_copy!(tapX, taps, bi, hwin, dim)
     end
 

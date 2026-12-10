@@ -185,6 +185,29 @@ GGUFGemma4BPE(
     true,
 )
 
+"""
+    GGUFLlamaSPM
+
+SentencePiece tokenizer built from a GGUF tokenizer section with
+`tokenizer.ggml.model == "llama"` (e.g. Nanbeige4.2 / Llama-1/2 SPM). Ids are
+0-based and match llama.cpp `llm_tokenizer_spm_session` score-merge ordering.
+"""
+struct GGUFLlamaSPM <: Tokenizer
+    tokens::Vector{String}
+    scores::Vector{Float32}
+    token_type::Vector{Int32}
+    vocab::Dict{String, Int}
+    byte_id::Vector{Int}
+    specials::Vector{_GGUFSpecial}
+    bos_token_id::Union{Nothing, Int}
+    eos_token_id::Union{Nothing, Int}
+    unk_token_id::Int
+    pad_token_id::Union{Nothing, Int}
+    chat_template::Union{Nothing, String}
+    add_bos::Bool
+    add_space_prefix::Bool
+end
+
 const _GGUF_PRE = Dict("qwen35" => :qwen35, "spark2_5" => :spark2_5, "lfm2" => :lfm2)
 
 # --- the GGUF tokenizer section ------------------------------------------------
@@ -262,6 +285,16 @@ function _scan_gguf_tokenizer_kv(path::AbstractString)
                 arr[i] = reinterpret(Int32, _u32(c))
             end
             kv[k] = arr
+        elseif k == "tokenizer.ggml.scores"
+            t == UInt32(9) || error("load_gguf_tokenizer: $k is not an array")
+            at = _u32(c)
+            at == UInt32(6) || error("load_gguf_tokenizer: $k elements are not float32")
+            n = Int(_u64(c))
+            arr = Vector{Float32}(undef, n)
+            for i in 1:n
+                arr[i] = _f32(c)
+            end
+            kv[k] = arr
         elseif t == UInt32(9)
             _skip_value!(c, t)
         else
@@ -276,8 +309,9 @@ function _load_gguf_tokenizer_impl(path::AbstractString)
     kv = _scan_gguf_tokenizer_kv(path)
     model = get(kv, "tokenizer.ggml.model", nothing)
     model == "gemma4" && return _build_gemma4_bpe(kv, path)
+    model == "llama" && return _build_llama_spm(kv, path)
     model == "gpt2" ||
-        error("load_gguf_tokenizer: tokenizer.ggml.model is $(repr(model)), want \"gpt2\"")
+        error("load_gguf_tokenizer: tokenizer.ggml.model is $(repr(model)), want \"gpt2\", \"gemma4\", or \"llama\"")
     pre = get(kv, "tokenizer.ggml.pre", nothing)
     haskey(_GGUF_PRE, pre) || error(
         "load_gguf_tokenizer: tokenizer.ggml.pre is $(repr(pre)), want one of $(join(repr.(sort!(collect(keys(_GGUF_PRE)))), ", "))",
@@ -792,7 +826,7 @@ tokenizer_metadata(tk::GGUFBPE) = (
 )
 
 """
-    StreamDetokenizer(tk::Union{GGUFBPE, GGUFGemma4BPE})
+    StreamDetokenizer(tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM})
 
 Turns ids into text as they arrive. `push!(dec, id)` returns the text that is
 complete so far. A UTF-8 sequence split across ids is held back until its
@@ -800,10 +834,10 @@ last byte arrives. `finish!(dec)` returns whatever bytes are still held. The
 concatenation of every push and the finish equals `decode` of the same ids.
 """
 mutable struct StreamDetokenizer
-    tk::Union{GGUFBPE, GGUFGemma4BPE}
+    tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM}
     pending::Vector{UInt8}
 end
-StreamDetokenizer(tk::Union{GGUFBPE, GGUFGemma4BPE}) = StreamDetokenizer(tk, UInt8[])
+StreamDetokenizer(tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM}) = StreamDetokenizer(tk, UInt8[])
 
 # Length of the longest prefix of `buf` that ends on a UTF-8 character boundary.
 # A stray continuation byte is treated as complete so it cannot stall the stream.
@@ -821,7 +855,13 @@ function _complete_utf8_prefix(buf::Vector{UInt8})
 end
 
 function Base.push!(dec::StreamDetokenizer, id::Integer)::String
-    dec.tk isa GGUFGemma4BPE ? _gemma4_token_bytes!(dec.pending, dec.tk, id) : _token_bytes!(dec.pending, dec.tk, id)
+    if dec.tk isa GGUFGemma4BPE
+        _gemma4_token_bytes!(dec.pending, dec.tk, id)
+    elseif dec.tk isa GGUFLlamaSPM
+        _spm_token_bytes!(dec.pending, dec.tk, id)
+    else
+        _token_bytes!(dec.pending, dec.tk, id)
+    end
     n = _complete_utf8_prefix(dec.pending)
     out = String(dec.pending[1:n])
     deleteat!(dec.pending, 1:n)
@@ -1026,7 +1066,303 @@ function _prompt_ids(tk::GGUFGemma4BPE, text::AbstractString)
     return ids
 end
 
-export GGUFBPE, GGUFGemma4BPE, load_gguf_tokenizer, StreamDetokenizer, finish!
+# --- llama SentencePiece (tokenizer.ggml.model == "llama") --------------------
+
+const _SPM_SPACE_STR = "▁"
+
+mutable struct _SpmSym
+    start_b::Int
+    len_b::Int
+    prev::Int
+    next::Int
+end
+
+struct _SpmBigram
+    left::Int
+    right::Int
+    score::Float32
+    size::Int
+end
+
+@inline function _spm_higher(a::_SpmBigram, b::_SpmBigram)::Bool
+    return (a.score > b.score) || (a.score == b.score && a.left < b.left)
+end
+
+function _spm_heap_push!(h::Vector{_SpmBigram}, x::_SpmBigram)
+    push!(h, x)
+    i = length(h)
+    @inbounds while i > 1
+        p = i >> 1
+        if _spm_higher(h[i], h[p])
+            h[i], h[p] = h[p], h[i]
+            i = p
+        else
+            break
+        end
+    end
+    return h
+end
+
+function _spm_heap_pop!(h::Vector{_SpmBigram})::_SpmBigram
+    @inbounds begin
+        top = h[1]
+        last_item = pop!(h)
+        if !isempty(h)
+            h[1] = last_item
+            n = length(h)
+            i = 1
+            while true
+                l = i << 1
+                l > n && break
+                r = l + 1
+                best = (r <= n && _spm_higher(h[r], h[l])) ? r : l
+                if _spm_higher(h[best], h[i])
+                    h[i], h[best] = h[best], h[i]
+                    i = best
+                else
+                    break
+                end
+            end
+        end
+        return top
+    end
+end
+
+@inline _spm_rev_key(start_b::Int, len_b::Int)::UInt64 = (UInt64(start_b) << 32) | UInt64(len_b)
+
+function _gguf_spm_vocab(tokens::Vector{String}, types::Vector{Int32})
+    vocab = Dict{String, Int}()
+    sizehint!(vocab, length(tokens))
+    for i in eachindex(tokens)
+        t = tokens[i]
+        j = get(vocab, t, nothing)
+        if j === nothing
+            vocab[t] = i - 1
+        elseif types[j+1] == _GGUF_TOK_UNUSED && types[i] != _GGUF_TOK_UNUSED
+            vocab[t] = i - 1
+        end
+    end
+    return vocab
+end
+
+function _build_llama_spm(kv::Dict{String, Any}, path::AbstractString)
+    haskey(kv, "tokenizer.ggml.tokens") || error("load_gguf_tokenizer: no tokenizer.ggml.tokens in $path")
+    tokens = kv["tokenizer.ggml.tokens"]::Vector{String}
+    isempty(tokens) && error("load_gguf_tokenizer: tokenizer.ggml.tokens is empty")
+    types = haskey(kv, "tokenizer.ggml.token_type") ?
+        (kv["tokenizer.ggml.token_type"]::Vector{Int32}) : fill(_GGUF_TOK_NORMAL, length(tokens))
+    length(types) == length(tokens) || error(
+        "load_gguf_tokenizer: token_type has $(length(types)) entries, tokens has $(length(tokens))",
+    )
+    scores = haskey(kv, "tokenizer.ggml.scores") ?
+        (kv["tokenizer.ggml.scores"]::Vector{Float32}) : zeros(Float32, length(tokens))
+    length(scores) == length(tokens) || error(
+        "load_gguf_tokenizer: scores has $(length(scores)) entries, tokens has $(length(tokens))",
+    )
+    vocab = _gguf_spm_vocab(tokens, types)
+    specials = _gguf_specials(tokens, types)
+    byte_id = fill(-1, 256)
+    hex_chars = ('0','1','2','3','4','5','6','7','8','9','A','B','C','D','E','F')
+    for b in 0:255
+        hi = hex_chars[(b >> 4) + 1]
+        lo = hex_chars[(b & 0x0f) + 1]
+        byte_id[b + 1] = get(vocab, string("<0x", hi, lo, ">"), -1)
+    end
+    _special_id(key) = begin
+        v = get(kv, key, nothing)
+        v === nothing ? nothing : Int(v)
+    end
+    unk = something(_special_id("tokenizer.ggml.unknown_token_id"), 0)
+    return GGUFLlamaSPM(
+        tokens,
+        scores,
+        types,
+        vocab,
+        byte_id,
+        specials,
+        _special_id("tokenizer.ggml.bos_token_id"),
+        _special_id("tokenizer.ggml.eos_token_id"),
+        unk,
+        _special_id("tokenizer.ggml.padding_token_id"),
+        get(kv, "tokenizer.chat_template", nothing),
+        Bool(get(kv, "tokenizer.ggml.add_bos_token", true)),
+        Bool(get(kv, "tokenizer.ggml.add_space_prefix", true)),
+    )
+end
+
+function _spm_resegment!(
+    out::Vector{Int},
+    text::String,
+    syms::Vector{_SpmSym},
+    sym_idx::Int,
+    tk::GGUFLlamaSPM,
+    rev_merge::Dict{UInt64, Tuple{Int, Int}},
+)
+    s = @inbounds syms[sym_idx]
+    sub = SubString(text, s.start_b, prevind(text, s.start_b + s.len_b))
+    tid = get(tk.vocab, sub, -1)
+    if tid >= 0
+        push!(out, tid)
+        return
+    end
+    pair = get(rev_merge, _spm_rev_key(s.start_b, s.len_b), nothing)
+    if pair === nothing
+        cu = codeunits(text)
+        @inbounds for j in s.start_b:(s.start_b + s.len_b - 1)
+            bid = tk.byte_id[Int(cu[j]) + 1]
+            push!(out, bid >= 0 ? bid : tk.unk_token_id)
+        end
+        return
+    end
+    _spm_resegment!(out, text, syms, pair[1], tk, rev_merge)
+    _spm_resegment!(out, text, syms, pair[2], tk, rev_merge)
+    return
+end
+
+function _spm_try_add_bigram!(
+    heap::Vector{_SpmBigram},
+    rev_merge::Dict{UInt64, Tuple{Int, Int}},
+    text::String,
+    syms::Vector{_SpmSym},
+    left::Int,
+    right::Int,
+    tk::GGUFLlamaSPM,
+)
+    (left <= 0 || right <= 0) && return
+    @inbounds begin
+        ls = syms[left]
+        rs = syms[right]
+        tot_b = ls.len_b + rs.len_b
+        sub = SubString(text, ls.start_b, prevind(text, ls.start_b + tot_b))
+        tid = get(tk.vocab, sub, -1)
+        tid >= 0 || return
+        sc = tk.scores[tid + 1]
+        _spm_heap_push!(heap, _SpmBigram(left, right, sc, tot_b))
+        rev_merge[_spm_rev_key(ls.start_b, tot_b)] = (left, right)
+    end
+    return
+end
+
+function _spm_tokenize_fragment!(out::Vector{Int}, tk::GGUFLlamaSPM, raw_text::String)
+    isempty(raw_text) && return out
+    text = replace(raw_text, ' ' => '▁')
+    cu = codeunits(text)
+    nc = length(cu)
+    syms = _SpmSym[]
+    offs = 1
+    idx = 0
+    while offs <= nc
+        b = @inbounds cu[offs]
+        clen = b < 0x80 ? 1 : b < 0xe0 ? 2 : b < 0xf0 ? 3 : 4
+        al = min(clen, nc - offs + 1)
+        idx += 1
+        next_off = offs + al
+        push!(syms, _SpmSym(offs, al, idx - 1, next_off > nc ? 0 : idx + 1))
+        offs = next_off
+    end
+    isempty(syms) && return out
+
+    heap = _SpmBigram[]
+    rev_merge = Dict{UInt64, Tuple{Int, Int}}()
+    for i in 1:(length(syms) - 1)
+        _spm_try_add_bigram!(heap, rev_merge, text, syms, i, i + 1, tk)
+    end
+    while !isempty(heap)
+        bg = _spm_heap_pop!(heap)
+        ls = syms[bg.left]
+        rs = syms[bg.right]
+        if ls.len_b == 0 || rs.len_b == 0 || (ls.len_b + rs.len_b != bg.size)
+            continue
+        end
+        ls.len_b += rs.len_b
+        rs.len_b = 0
+        ls.next = rs.next
+        rs.next > 0 && (syms[rs.next].prev = bg.left)
+        _spm_try_add_bigram!(heap, rev_merge, text, syms, ls.prev, bg.left, tk)
+        _spm_try_add_bigram!(heap, rev_merge, text, syms, bg.left, ls.next, tk)
+    end
+    cur = 1
+    while cur > 0
+        _spm_resegment!(out, text, syms, cur, tk, rev_merge)
+        cur = syms[cur].next
+    end
+    return out
+end
+
+"""
+    encode(tk::GGUFLlamaSPM, text; parse_special=true, add_special=false) -> Vector{Int}
+
+Encode `text` to 0-based ids matching llama.cpp `llm_tokenizer_spm_session`
+for `tokenizer.ggml.model == "llama"`.
+"""
+function encode(tk::GGUFLlamaSPM, raw_text::AbstractString; parse_special::Bool=true, add_special::Bool=false)::Vector{Int}
+    ids = Int[]
+    is_prev_special = true
+    if add_special && tk.add_bos && tk.bos_token_id !== nothing
+        push!(ids, tk.bos_token_id)
+    end
+    s = String(raw_text)
+    isempty(s) && return ids
+    for (id, frag) in _partition_specials(tk, s, parse_special)
+        if id >= 0
+            push!(ids, id)
+            is_prev_special = true
+        else
+            t = (tk.add_space_prefix && is_prev_special) ? (" " * frag) : frag
+            _spm_tokenize_fragment!(ids, tk, t)
+            is_prev_special = false
+        end
+    end
+    return ids
+end
+
+function _spm_token_bytes!(buf::Vector{UInt8}, tk::GGUFLlamaSPM, id::Integer)
+    0 <= id < length(tk.tokens) ||
+        error("decode: token id $id is outside the vocabulary of $(length(tk.tokens)) tokens")
+    i = Int(id) + 1
+    ty = tk.token_type[i]
+    text = tk.tokens[i]
+    if ty == _GGUF_TOK_BYTE
+        push!(buf, _gemma4_byte_value(id, text))
+    elseif ty == _GGUF_TOK_NORMAL || ty == _GGUF_TOK_USER || ty == _GGUF_TOK_CONTROL || ty == _GGUF_TOK_UNKNOWN
+        append!(buf, codeunits(replace(text, _SPM_SPACE_STR => " ")))
+    else
+        error("decode: token id $id has type $ty (unused), which has no text")
+    end
+    return buf
+end
+
+"""
+    decode(tk::GGUFLlamaSPM, ids) -> String
+
+Concatenate text of `ids` as llama.cpp detokenizes SPM vocabularies: `▁` becomes
+a space, BYTE tokens `<0xXX>` emit raw bytes, and special tokens emit verbatim.
+"""
+function decode(tk::GGUFLlamaSPM, ids::AbstractVector{<:Integer})::String
+    buf = UInt8[]
+    for id in ids
+        _spm_token_bytes!(buf, tk, id)
+    end
+    return String(buf)
+end
+
+tokenizer_metadata(tk::GGUFLlamaSPM) = (
+    kind=:gguf_llama_spm,
+    vocab_size=length(tk.tokens),
+    bos_token_id=tk.bos_token_id,
+    eos_token_id=tk.eos_token_id,
+    pad_token_id=tk.pad_token_id,
+)
+
+function _prompt_ids(tk::GGUFLlamaSPM, text::AbstractString)
+    ids = encode(tk, text)
+    if tk.add_bos && tk.bos_token_id !== nothing && (isempty(ids) || first(ids) != tk.bos_token_id)
+        pushfirst!(ids, tk.bos_token_id)
+    end
+    return ids
+end
+
+export GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM, load_gguf_tokenizer, StreamDetokenizer, finish!
 
 load_gguf_tokenizer(path::AbstractString) =
     _load_boundary(() -> _load_gguf_tokenizer_impl(path), :load_gguf_tokenizer)

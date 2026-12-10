@@ -814,6 +814,7 @@ function _prefill_impl!(s::Session, tokens::AbstractVector{Int}, span::_EngineSp
         swiglu!(cpu, act, gate, up, wl)
         matmul!(cpu, down, act, bt.wdown, wl)
         _add_storage!(hp.storage, down.storage) # residual
+        _maybe_loop_end_rms!(cpu, hp, normed2, bt, tensors, wl, s.eps)
     end
 
     if haskey(tensors, :final_rms) && tensors.final_rms !== nothing
@@ -1011,6 +1012,7 @@ function _session_consume!(s::Session, tok::Int)
         swiglu!(cpu, act, gate, up, wl)
         matmul!(cpu, down, act, bt.wdown, wl)
         _add_storage!(hp.storage, down.storage) # residual
+        _maybe_loop_end_rms!(cpu, hp, normed2, bt, tensors, wl, s.eps)
     end
     # write the new hidden row (storage CONTENT, not a field reassignment)
     _write_hidden_row_storage!(s.h, hp.storage, pos0)

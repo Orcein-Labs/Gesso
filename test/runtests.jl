@@ -180,6 +180,7 @@ using Gesso: reference_prefill, reference_generate
     include("test_gemma4_chat.jl")
     include("test_spark_chat.jl")
     include("test_gemma4.jl")
+    include("test_nanbeige_loop.jl")
 
     # Phase 3 (§LXXVI item D): the REAL-model gate — one named skip unless
     # GESSO_SMOLLM2_DIR points at a local snapshot; it never downloads

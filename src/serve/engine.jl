@@ -4,7 +4,7 @@
 # GPU type and the package stays free of CUDA.
 
 using ..Inference:
-    GGUFBPE, GGUFGemma4BPE, render_chat, render_gemma4_chat, render_spark_chat, chat_family,
+    GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM, render_chat, render_gemma4_chat, render_spark_chat, chat_family,
     reference_generate, GenerateState, Sampler
 import ..Inference: encode, decode
 
@@ -20,7 +20,7 @@ function gguf_chat_model(
     model,
     tensors,
     spec,
-    tk::Union{GGUFBPE, GGUFGemma4BPE};
+    tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM};
     backend,
     n_ctx::Integer,
     model_id::AbstractString,
@@ -109,7 +109,7 @@ end
 # so the two cannot disagree about the bytes they cover. LFM has no thinking
 # switch; its generation prompt never opens a `<think>` block.
 function _render_prompt(
-    tk::Union{GGUFBPE, GGUFGemma4BPE},
+    tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM},
     family::Symbol,
     msgs,
     tools,
@@ -154,7 +154,7 @@ end
 # messages are merged by the template does not begin with the lone rendering,
 # so it gets 0 and no boundary.
 function _system_prefix_len(
-    tk::Union{GGUFBPE, GGUFGemma4BPE},
+    tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM},
     family::Symbol,
     msgs,
     tools,
@@ -182,7 +182,7 @@ end
 # the token the chat template ends a turn with, so the named turn-end tokens are
 # added whenever the vocabulary has them. "<|tool_response>" ends a Gemma 4 turn
 # too: after a tool call the model would otherwise invent the tool's reply.
-function _engine_eos_ids(tk::Union{GGUFBPE, GGUFGemma4BPE})::Vector{Int}
+function _engine_eos_ids(tk::Union{GGUFBPE, GGUFGemma4BPE, GGUFLlamaSPM})::Vector{Int}
     ids = Int[]
     tk.eos_token_id === nothing || push!(ids, tk.eos_token_id)
     for name in ("<|im_end|>", "<|endoftext|>", "<turn|>", "<|tool_response>")
