@@ -968,6 +968,9 @@ mutable struct LavaLFMFastRunner{M, TN}
     attn_part_buf::Lava.LavaArray{Float32, 4}
     argmax_val::Lava.LavaArray{Float32, 3}
     argmax_idx::Lava.LavaArray{Int32, 3}
+    q81_q_buf::Lava.LavaArray{UInt32, 1}
+    q81_ds_buf::Lava.LavaArray{Float32, 1}
+    use_q81::Bool
 
     # Captured graphs keyed by (T, with_head::Bool)
     captures::Dict{Tuple{Int, Bool}, Lava.CapturedSequence}
@@ -1106,6 +1109,10 @@ function LavaLFMFastRunner(model, tensors; max_ctx::Int=2048)
     attn_part_buf = Lava.LavaArray{Float32, 4}(undef, _LFM_FAST_ATTN_SPLITS, n_heads, Tmax, d_head + 2)
     argmax_val = Lava.LavaArray{Float32, 3}(undef, 5, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
     argmax_idx = Lava.LavaArray{Int32, 3}(undef, 3, _LFM_FAST_ARGMAX_CHUNKS, Tmax)
+    max_q81_blk = cld(max(dim, n_heads * d_head, ff_dim), 32)
+    q81_q_buf = Lava.LavaArray{UInt32, 1}(undef, 8 * max_q81_blk * Tmax)
+    q81_ds_buf = Lava.LavaArray{Float32, 1}(undef, 2 * max_q81_blk * Tmax)
+    use_q81 = get(ENV, "GESSO_LAVA_Q81", "1") != "0" && _lqf_can_warp()
 
     return LavaLFMFastRunner{typeof(model), typeof(tensors)}(
         model, tensors, dim, ff_dim, n_heads, n_kv_heads, d_head, group, vocab, max_ctx,
@@ -1118,6 +1125,7 @@ function LavaLFMFastRunner(model, tensors; max_ctx::Int=2048)
         h_buf, normed_buf, q_buf, k_buf, v_buf, a_buf, gh_buf, sub_buf,
         ffn_act_buf, ffn_gate_buf, ffn_up_buf, mixed_buf, logits_buf,
         attn_part_buf, argmax_val, argmax_idx,
+        q81_q_buf, q81_ds_buf, use_q81,
         Dict{Tuple{Int, Bool}, Lava.CapturedSequence}(), 0,
     )
 end
@@ -1140,11 +1148,26 @@ end
     return Y_nt
 end
 
-function _lfm_launch_qkv_hg!(be, bt, q_nt, k_nt, v_nt, gh_nt, normed_nt, hg_t, dim::Int, n_heads::Int, T::Int)
+@inline function _lfm_linear_q81_nt!(r, Y_nt, X_nt, w; prequantized::Bool=false)
+    r.use_q81 || return _lfm_linear_nt!(Y_nt, X_nt, w)
+    ws = w.storage
+    if ws isa LavaBlockQuant
+        _lqf_matmul_q81_nt!(Y_nt, X_nt, r.q81_q_buf, r.q81_ds_buf, ws; prequantized=prequantized) ||
+            error("FastRunner: unsupported quant kind=$(ws.kind) T=$(size(X_nt, 2))")
+    else
+        error("FastRunner: expected LavaBlockQuant weight, got $(typeof(ws))")
+    end
+    return Y_nt
+end
+
+function _lfm_launch_qkv_hg!(be, r::LavaLFMFastRunner, bt, q_nt, k_nt, v_nt, gh_nt, normed_nt, hg_t, dim::Int, n_heads::Int, T::Int)
+    if r.use_q81
+        _lqf_quantize_q81!(r.q81_q_buf, r.q81_ds_buf, normed_nt)
+    end
     Lava.concurrent_dispatch_group() do
-        _lfm_linear_nt!(q_nt, normed_nt, bt.wq)
-        _lfm_linear_nt!(k_nt, normed_nt, bt.wk)
-        _lfm_linear_nt!(v_nt, normed_nt, bt.wv)
+        _lfm_linear_q81_nt!(r, q_nt, normed_nt, bt.wq; prequantized=r.use_q81)
+        _lfm_linear_q81_nt!(r, k_nt, normed_nt, bt.wk; prequantized=r.use_q81)
+        _lfm_linear_q81_nt!(r, v_nt, normed_nt, bt.wv; prequantized=r.use_q81)
         if hg_t !== nothing
             ng_hg = cld(n_heads, _LQF_WARPS)
             _lfm_f32_gemv_nt_kernel!(be)(
@@ -1204,17 +1227,17 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
 
         if r.hist[bi] !== nothing
             bcx_nt = drv(Float32, r.conv_bcx[bi], (3 * r.dim, T), 0)
-            _lfm_linear_nt!(bcx_nt, normed_nt, bt.wshort_in)
+            _lfm_linear_q81_nt!(r, bcx_nt, normed_nt, bt.wshort_in)
             _lfm_shortconv_mix_snap_nt_kernel!(be)(
                 mixed_nt, bcx_nt, r.wshort_conv[bi], r.hist[bi], r.hist_snap[bi],
                 r.dim, T, r.conv_width[bi], save_snap;
                 ndrange=r.dim, workgroupsize=(256,),
             )
-            _lfm_linear_nt!(sub_nt, mixed_nt, bt.wshort_out)
+            _lfm_linear_q81_nt!(r, sub_nt, mixed_nt, bt.wshort_out)
         else
             # Concurrent Q || K || V || head_gate!
             hg_t = r.wattn_head_gate_t[bi]
-            _lfm_launch_qkv_hg!(be, bt, q_nt, k_nt, v_nt, gh_nt, normed_nt, hg_t, r.dim, r.n_heads, T)
+            _lfm_launch_qkv_hg!(be, r, bt, q_nt, k_nt, v_nt, gh_nt, normed_nt, hg_t, r.dim, r.n_heads, T)
 
             qn = r.q_norm[bi]
             kn = r.k_norm[bi]
@@ -1239,7 +1262,7 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
                 a3_nt, part4, gh_nt, r.n_heads, nsplit, T, hg_t !== nothing;
                 ndrange=cld(ncombine, 4) * 128, workgroupsize=(128,),
             )
-            _lfm_linear_nt!(sub_nt, a_nt, bt.wo)
+            _lfm_linear_q81_nt!(r, sub_nt, a_nt, bt.wo)
         end
 
         if r.attn_post_rms[bi] !== nothing
@@ -1260,19 +1283,21 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
 
         # FFN block: fused GateUpSwiGLU (or fallback) -> Down -> PostNormAdd / fused next-norm
         wgs = bt.wgate.storage; wus = bt.wup.storage
-        if wgs isa LavaBlockQuant && wus isa LavaBlockQuant &&
-           _lqf_gateup_swiglu_nt!(act_nt, normed_nt, wgs, wus)
-        else
+        ok_gu = wgs isa LavaBlockQuant && wus isa LavaBlockQuant &&
+            (r.use_q81 ? _lqf_gateup_swiglu_q81_nt!(act_nt, normed_nt, r.q81_q_buf, r.q81_ds_buf, wgs, wus) :
+                         _lqf_gateup_swiglu_nt!(act_nt, normed_nt, wgs, wus))
+        if !ok_gu
             gate_nt = drv(Float32, r.ffn_gate_buf, (r.ff_dim, T), 0)
             up_nt = drv(Float32, r.ffn_up_buf, (r.ff_dim, T), 0)
+            r.use_q81 && _lqf_quantize_q81!(r.q81_q_buf, r.q81_ds_buf, normed_nt)
             Lava.concurrent_dispatch_group() do
-                _lfm_linear_nt!(gate_nt, normed_nt, bt.wgate)
-                _lfm_linear_nt!(up_nt, normed_nt, bt.wup)
+                _lfm_linear_q81_nt!(r, gate_nt, normed_nt, bt.wgate; prequantized=r.use_q81)
+                _lfm_linear_q81_nt!(r, up_nt, normed_nt, bt.wup; prequantized=r.use_q81)
             end
             _lfm_swiglu_nt_kernel!(be)(act_nt, gate_nt, up_nt, r.ff_dim * T;
                 ndrange=r.ff_dim * T, workgroupsize=(256,))
         end
-        _lfm_linear_nt!(sub_nt, act_nt, bt.wdown)
+        _lfm_linear_q81_nt!(r, sub_nt, act_nt, bt.wdown)
 
         if r.ffn_post_rms[bi] !== nothing
             _lfm_post_norm_add_nt_kernel!(be)(
@@ -1307,9 +1332,9 @@ function _lfm_emit_forward!(r::LavaLFMFastRunner, T::Int, with_head::Bool)
                 ndrange=T * 256, workgroupsize=(256,),
             )
         end
-        _lfm_linear_nt!(logits_nt, normed_nt, r.tensors.lm_head)
+        _lfm_linear_q81_nt!(r, logits_nt, normed_nt, r.tensors.lm_head)
     else
-        _lfm_linear_nt!(logits_nt, h_nt, r.tensors.lm_head)
+        _lfm_linear_q81_nt!(r, logits_nt, h_nt, r.tensors.lm_head)
     end
 
     _lfm_argmax_stage1_kernel!(be)(

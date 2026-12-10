@@ -261,3 +261,58 @@ end
     out != 0x00
 end
 push!(KNOWN_INTRINSICS, "_lava_subgroup_any")
+
+# ---------------------------------------------------------------------------
+# 4×8-bit Packed Integer Dot Product (SPV_KHR_integer_dot_product / dp4a)
+# ---------------------------------------------------------------------------
+
+"""
+    sdot4(a::UInt32, b::UInt32) -> Int32
+
+Signed 4×Int8 packed dot product (`OpSDot` with `PackedVectorFormat4x8Bit`).
+"""
+@inline function sdot4(a::UInt32, b::UInt32)::Int32
+    Base.llvmcall(("""
+        declare i32 @_lava_sdot4(i32, i32) #0
+        define i32 @entry(i32 %a, i32 %b) #0 {
+            %r = call i32 @_lava_sdot4(i32 %a, i32 %b)
+            ret i32 %r
+        }
+        attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Int32, Tuple{UInt32, UInt32}, a, b)
+end
+push!(KNOWN_INTRINSICS, "_lava_sdot4")
+
+"""
+    udot4(a::UInt32, b::UInt32) -> UInt32
+
+Unsigned 4×UInt8 packed dot product (`OpUDot` with `PackedVectorFormat4x8Bit`).
+"""
+@inline function udot4(a::UInt32, b::UInt32)::UInt32
+    Base.llvmcall(("""
+        declare i32 @_lava_udot4(i32, i32) #0
+        define i32 @entry(i32 %a, i32 %b) #0 {
+            %r = call i32 @_lava_udot4(i32 %a, i32 %b)
+            ret i32 %r
+        }
+        attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), UInt32, Tuple{UInt32, UInt32}, a, b)
+end
+push!(KNOWN_INTRINSICS, "_lava_udot4")
+
+"""
+    sudot4(a::UInt32, b::UInt32) -> Int32
+
+Mixed signed 4×Int8 (`a`) × unsigned 4×UInt8 (`b`) packed dot product (`OpSUDot`).
+"""
+@inline function sudot4(a::UInt32, b::UInt32)::Int32
+    Base.llvmcall(("""
+        declare i32 @_lava_sudot4(i32, i32) #0
+        define i32 @entry(i32 %a, i32 %b) #0 {
+            %r = call i32 @_lava_sudot4(i32 %a, i32 %b)
+            ret i32 %r
+        }
+        attributes #0 = { alwaysinline nounwind readnone }
+    """, "entry"), Int32, Tuple{UInt32, UInt32}, a, b)
+end
+push!(KNOWN_INTRINSICS, "_lava_sudot4")

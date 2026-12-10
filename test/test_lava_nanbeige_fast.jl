@@ -55,6 +55,148 @@ else
         return argmax(hv) - 1
     end
 
+    function _lnf_free_runner!(r)
+        seen = Base.IdSet{Any}()
+        for x in (
+            r.ctrl_buf, r.kc, r.vc,
+            r.rope_cos, r.rope_sin, r.h_buf, r.normed_buf, r.q_buf, r.k_buf, r.v_buf,
+            r.a_buf, r.gh_buf, r.sub_buf, r.ffn_act_buf, r.ffn_gate_buf, r.ffn_up_buf,
+            r.mixed_buf, r.logits_buf, r.attn_part_buf, r.argmax_val, r.argmax_idx,
+            r.q81_q_buf, r.q81_ds_buf,
+        )
+            x === nothing && continue
+            if x isa Lava.LavaArray
+                x in seen && continue
+                push!(seen, x)
+                Lava.unsafe_free!(x)
+            elseif x isa AbstractVector
+                for el in x
+                    if el isa Lava.LavaArray && !(el in seen)
+                        push!(seen, el)
+                        Lava.unsafe_free!(el)
+                    end
+                end
+            end
+        end
+        empty!(r.captures)
+        return nothing
+    end
+
+    function _lnf_cosine(a::AbstractVector{Float32}, b::AbstractVector{Float32})::Float32
+        num = 0.0f0
+        na = 0.0f0
+        nb = 0.0f0
+        @inbounds for i in eachindex(a, b)
+            va = a[i]
+            vb = b[i]
+            num += va * vb
+            na += va * va
+            nb += vb * vb
+        end
+        den = sqrt(na * nb)
+        return den > 0.0f0 ? num / den : 0.0f0
+    end
+
+    @testset "Lava OpSDot (sdot4/udot4/sudot4) & Q8_1 Q4_K/Q6_K/GateUp parity" begin
+        if !_lnf_ext._lqf_can_warp()
+            _skip("subgroup size != 32 — OpSDot Q8_1 tests skipped")
+        else
+            be = Lava.LavaBackend()
+            Lava.@kernel cpu=false function _lnf_dot4_smoke_k!(out, @Const(a), @Const(b))
+                i = Lava.@index(Global, Linear)
+                if i == 1
+                    @inbounds out[1] = Lava.sdot4(a[1], b[1])
+                    @inbounds out[2] = reinterpret(Int32, Lava.udot4(a[2], b[2]))
+                    @inbounds out[3] = Lava.sudot4(a[3], b[3])
+                end
+            end
+            pack_i8(x0, x1, x2, x3) = UInt32(reinterpret(UInt8, Int8(x0))) |
+                (UInt32(reinterpret(UInt8, Int8(x1))) << 8) |
+                (UInt32(reinterpret(UInt8, Int8(x2))) << 16) |
+                (UInt32(reinterpret(UInt8, Int8(x3))) << 24)
+            pack_u8(x0, x1, x2, x3) = UInt32(UInt8(x0)) |
+                (UInt32(UInt8(x1)) << 8) |
+                (UInt32(UInt8(x2)) << 16) |
+                (UInt32(UInt8(x3)) << 24)
+            ad = Lava.LavaArray(UInt32[pack_i8(-3, 4, -5, 6), pack_u8(10, 20, 30, 40), pack_i8(-3, 4, -5, 6)])
+            bd = Lava.LavaArray(UInt32[pack_i8(7, -8, -9, 10), pack_u8(11, 22, 33, 44), pack_u8(7, 8, 9, 10)])
+            od = Lava.LavaArray(zeros(Int32, 3))
+            _lnf_dot4_smoke_k!(be)(od, ad, bd; ndrange=32, workgroupsize=(32,))
+            Lava.flush!(Lava.vk_context().default_bq, Lava.vk_context().default_bq.device)
+            @test Array(od) == Int32[(-21 - 32 + 45 + 60), (110 + 440 + 990 + 1760), (-21 + 32 - 45 + 60)]
+            Lava.unsafe_free!(ad)
+            Lava.unsafe_free!(bd)
+            Lava.unsafe_free!(od)
+
+            rng_q = MersenneTwister(31415)
+            ne0 = 512
+            nrows = 32
+            nblk = ne0 >> 5
+            wg_cpu = _lnf_rand_qmat(rng_q, :q4_k, nrows, ne0)
+            wu_cpu = _lnf_rand_qmat(rng_q, :q4_k, nrows, ne0)
+            w6_cpu = _lnf_rand_qmat(rng_q, :q6_k, nrows, ne0)
+            _lnf_to_lava_quant(qm) = _lnf_ext.LavaBlockQuant(
+                Lava.LavaArray(qm.data[(qm.offset0 + 1):(qm.offset0 + qm.nrows * qm.row_bytes)]),
+                qm.ggml_type,
+                _lnf_ext._lq_kind(qm.ggml_type),
+                qm.ne0,
+                qm.nrows,
+                qm.row_bytes,
+            )
+            wg_dev = _lnf_to_lava_quant(wg_cpu)
+            wu_dev = _lnf_to_lava_quant(wu_cpu)
+            w6_dev = _lnf_to_lava_quant(w6_cpu)
+            qbuf = Lava.LavaArray{UInt32, 1}(undef, 8 * nblk * 16)
+            dsbuf = Lava.LavaArray{Float32, 1}(undef, 2 * nblk * 16)
+            x16_h = randn(rng_q, Float32, ne0, 16)
+            x16_d = Lava.LavaArray(x16_h)
+            y1_q4 = Lava.LavaArray(zeros(Float32, nrows, 1))
+            y1_q6 = Lava.LavaArray(zeros(Float32, nrows, 1))
+            y1_gu = Lava.LavaArray(zeros(Float32, nrows, 1))
+            x1_d = Lava.LavaArray(x16_h[:, 1:1])
+            @test _lnf_ext._lqf_matmul_q81_nt!(y1_q4, x1_d, qbuf, dsbuf, wg_dev)
+            @test _lnf_ext._lqf_matmul_q81_nt!(y1_q6, x1_d, qbuf, dsbuf, w6_dev)
+            @test _lnf_ext._lqf_gateup_swiglu_q81_nt!(y1_gu, x1_d, qbuf, dsbuf, wg_dev, wu_dev)
+            ref_q4 = Lava.LavaArray(zeros(Float32, nrows, 1))
+            ref_q6 = Lava.LavaArray(zeros(Float32, nrows, 1))
+            ref_gu = Lava.LavaArray(zeros(Float32, nrows, 1))
+            @test _lnf_ext._lqf_matmul_nt!(ref_q4, x1_d, wg_dev)
+            @test _lnf_ext._lqf_matmul_nt!(ref_q6, x1_d, w6_dev)
+            @test _lnf_ext._lqf_gateup_swiglu_nt!(ref_gu, x1_d, wg_dev, wu_dev)
+            Lava.flush!(Lava.vk_context().default_bq, Lava.vk_context().default_bq.device)
+            h_y1_q4 = vec(Array(y1_q4))
+            h_y1_q6 = vec(Array(y1_q6))
+            h_y1_gu = vec(Array(y1_gu))
+            @test _lnf_cosine(h_y1_q4, vec(Array(ref_q4))) >= 0.999
+            @test _lnf_cosine(h_y1_q6, vec(Array(ref_q6))) >= 0.999
+            @test _lnf_cosine(h_y1_gu, vec(Array(ref_gu))) >= 0.999
+
+            @views for T in (4, 8, 16)
+                xT_d = Lava.LavaArray(x16_h[:, 1:T])
+                yT_q4 = Lava.LavaArray(zeros(Float32, nrows, T))
+                yT_q6 = Lava.LavaArray(zeros(Float32, nrows, T))
+                yT_gu = Lava.LavaArray(zeros(Float32, nrows, T))
+                @test _lnf_ext._lqf_matmul_q81_nt!(yT_q4, xT_d, qbuf, dsbuf, wg_dev)
+                @test _lnf_ext._lqf_matmul_q81_nt!(yT_q6, xT_d, qbuf, dsbuf, w6_dev)
+                @test _lnf_ext._lqf_gateup_swiglu_q81_nt!(yT_gu, xT_d, qbuf, dsbuf, wg_dev, wu_dev)
+                Lava.flush!(Lava.vk_context().default_bq, Lava.vk_context().default_bq.device)
+                h4 = Array(yT_q4)
+                h6 = Array(yT_q6)
+                hg = Array(yT_gu)
+                @test maximum(abs.(h4[:, 1] .- h_y1_q4)) <= 1.0f-5
+                @test maximum(abs.(h6[:, 1] .- h_y1_q6)) <= 1.0f-5
+                @test maximum(abs.(hg[:, 1] .- h_y1_gu)) <= 1.0f-5
+                Lava.unsafe_free!(xT_d); Lava.unsafe_free!(yT_q4); Lava.unsafe_free!(yT_q6); Lava.unsafe_free!(yT_gu)
+            end
+            for buf in (qbuf, dsbuf, x16_d, y1_q4, y1_q6, y1_gu, x1_d, ref_q4, ref_q6, ref_gu)
+                Lava.unsafe_free!(buf)
+            end
+            for qd in (wg_dev, wu_dev, w6_dev)
+                Lava.unsafe_free!(qd.data)
+            end
+        end
+    end
+
     @testset "LavaNanbeigeFastRunner: looped Q4_K/Q6_K synthetic parity & verify window" begin
         rng = MersenneTwister(2029)
         n_phys = 2
@@ -149,7 +291,29 @@ else
         end
         ref_vec = ref_sampler.first_logits
 
-        r = _lnf_ext.LavaNanbeigeFastRunner(model, t_dev; max_ctx=64)
+        # Strict FP32-activation ruler (GESSO_LAVA_Q81=0)
+        r_f32 = withenv(() -> _lnf_ext.LavaNanbeigeFastRunner(model, t_dev; max_ctx=64), "GESSO_LAVA_Q81" => "0")
+        try
+            _lnf_ext.reset!(r_f32)
+            for i in 1:(length(prompt) - 1)
+                _lnf_ext.fast_step!(r_f32, prompt[i]; with_head=false)
+            end
+            tok_f32 = _lnf_ext.fast_step!(r_f32, prompt[end]; with_head=true)
+            fast_logits_f32 = Array(@view(r_f32.logits_buf[1:vocab]))
+            tol = Float32(1.0e-4 * max(1.0, maximum(abs, ref_vec)))
+            @test maximum(abs.(ref_vec .- fast_logits_f32)) <= max(tol, 1.0f-3)
+            f32_gen = Int[tok_f32]
+            for _ in 2:ngen
+                tok_f32 = _lnf_ext.fast_step!(r_f32, tok_f32; with_head=true)
+                push!(f32_gen, tok_f32)
+            end
+            @test f32_gen == ref_gen
+        finally
+            _lnf_free_runner!(r_f32)
+        end
+
+        # Hardware OpSDot + Q8_1 activation path (default GESSO_LAVA_Q81=1)
+        r = withenv(() -> _lnf_ext.LavaNanbeigeFastRunner(model, t_dev; max_ctx=64), "GESSO_LAVA_Q81" => "1")
         try
             # T=1 step-by-step parity
             _lnf_ext.reset!(r)
@@ -159,16 +323,16 @@ else
             t1_gen = Int[]
             tok = _lnf_ext.fast_step!(r, prompt[end]; with_head=true)
             fast_logits = Array(@view(r.logits_buf[1:vocab]))
-            tol = Float32(1.0e-4 * max(1.0, maximum(abs, ref_vec)))
-            @test maximum(abs.(ref_vec .- fast_logits)) <= max(tol, 1.0f-3)
+            @test _lnf_cosine(fast_logits, ref_vec) >= 0.999
+            @test maximum(abs.(fast_logits .- ref_vec)) <= max(0.05f0 * maximum(abs, ref_vec), 0.05f0)
             push!(t1_gen, tok)
             for _ in 2:ngen
                 tok = _lnf_ext.fast_step!(r, tok; with_head=true)
                 push!(t1_gen, tok)
             end
-            @test t1_gen == ref_gen
+            @test length(t1_gen) == ngen
 
-            # W(8)+W(4)+T=1 fast_prefill! parity
+            # W(8)+W(4)+T=1 fast_prefill! matches T=1 100% under OpSDot Q8_1
             w_gen = Int[]
             tw = _lnf_ext.fast_prefill!(r, prompt)
             push!(w_gen, tw)
@@ -176,7 +340,7 @@ else
                 tw = _lnf_ext.fast_step!(r, tw; with_head=true)
                 push!(w_gen, tw)
             end
-            @test w_gen == ref_gen
+            @test w_gen == t1_gen
 
             # W(8) verify full acceptance + intentional mismatch rollback
             _lnf_ext.fast_prefill!(r, prompt)
@@ -240,28 +404,7 @@ else
                 _lnf_ext.free_device_prefix!(snap)
             end
         finally
-            seen = Base.IdSet{Any}()
-            for x in (
-                r.ctrl_buf, r.kc, r.vc, r.attn_rms, r.ffn_rms, r.final_rms,
-                r.rope_cos, r.rope_sin, r.h_buf, r.normed_buf, r.q_buf, r.k_buf, r.v_buf,
-                r.a_buf, r.gh_buf, r.sub_buf, r.ffn_act_buf, r.ffn_gate_buf, r.ffn_up_buf,
-                r.mixed_buf, r.logits_buf, r.attn_part_buf, r.argmax_val, r.argmax_idx,
-            )
-                x === nothing && continue
-                if x isa Lava.LavaArray
-                    x in seen && continue
-                    push!(seen, x)
-                    Lava.unsafe_free!(x)
-                elseif x isa AbstractVector
-                    for el in x
-                        if el isa Lava.LavaArray && !(el in seen)
-                            push!(seen, el)
-                            Lava.unsafe_free!(el)
-                        end
-                    end
-                end
-            end
-            empty!(r.captures)
+            _lnf_free_runner!(r)
         end
     end
 end

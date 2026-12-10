@@ -200,6 +200,7 @@ include("lava_qwen4exp.jl")
 
 # LFM2 / LFM2.5: the gated short convolution and the biased host MoE route.
 include("lava_lfm2.jl")
+include("lava_quant_q81.jl")
 include("lava_lfm_fast.jl")
 include("lava_nanbeige_fast.jl")
 

@@ -26,6 +26,7 @@ public fft, fft!, rfft, rfft!, fftany!, fftmixed!, stft, hannwindow,
 export set_dispatch_logging!, get_dispatch_log
 export concurrent_dispatch_group, concurrent_indirect_group
 export verify_gpu_av
+export sdot4, udot4, sudot4
 
 # Graphics exports
 export GraphicsPipeline, Rasterizer, TrianglePipeline, LinePipeline
