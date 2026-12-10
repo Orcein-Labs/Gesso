@@ -154,16 +154,29 @@ function _lava_note_op!(op::Symbol, dt::UInt64)
     return
 end
 
+const _LAVA_DEFERRED_FREES = Lava.LavaArray[]
+
+function _lava_drain_deferred_frees!()
+    isempty(_LAVA_DEFERRED_FREES) && return nothing
+    for x in _LAVA_DEFERRED_FREES
+        Lava.unsafe_free!(x)
+    end
+    empty!(_LAVA_DEFERRED_FREES)
+    return nothing
+end
+
 function _lava_sync!()
-    a = _LAVA_DECODE_AUDIT
-    if a.enabled
+    a = _LAVA_DEFERRED_FREES
+    audit = _LAVA_DECODE_AUDIT
+    if audit.enabled
         t = time_ns()
         KA.synchronize(KALava())
-        a.sync_ns += time_ns() - t
-        a.syncs += 1
-        return
+        audit.sync_ns += time_ns() - t
+        audit.syncs += 1
+    else
+        KA.synchronize(KALava())
     end
-    KA.synchronize(KALava())
+    isempty(a) || _lava_drain_deferred_frees!()
     return
 end
 
@@ -178,12 +191,18 @@ _lava_after_op!(::Gesso.DecodeWorkload) = nothing
 Gesso.Inference._profile_sync(::LavaBackend) = _lava_sync!()
 
 # The block arena, a closed GenerateState and the prefill's dropped KV copies
-# hand their device arrays back here. Without this method they waited for a GC
-# finalizer, and a run after another in the same process could find the last
-# run's caches still holding the card. A LavaArray's DataRef is refcounted, so
-# freeing a view drops only the view's reference, and a batch that uses the
-# array holds its own (pin!), so in-flight work keeps its buffer.
-Gesso.Inference._release_storage!(x::Lava.LavaArray) = (Lava.unsafe_free!(x); nothing)
+# hand their device arrays back here. Deferring while a batch is open avoids
+# draining default_bq mid-layer when _arena_release! frees temporaries.
+function Gesso.Inference._release_storage!(x::Lava.LavaArray)
+    bq = Lava.vk_context().default_bq
+    if bq.active_batch !== nothing
+        push!(_LAVA_DEFERRED_FREES, x)
+        length(_LAVA_DEFERRED_FREES) >= 64 && _lava_sync!()
+    else
+        Lava.unsafe_free!(x)
+    end
+    return nothing
+end
 
 # A completed engine action leaves all primary device work synchronized.
 function Gesso.Inference._engine_boundary!(::LavaBackend)

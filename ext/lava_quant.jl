@@ -52,11 +52,25 @@ abstract type LavaDenseQuant end
 
 struct LavaBlockQuant <: LavaDenseQuant
     data::Lava.LavaArray{UInt8,1}
+    data_u32::Union{Nothing, Lava.LavaArray{UInt32,1}}
     ggml_type::Int32
     kind::Int
     ne0::Int
     nrows::Int
     row_bytes::Int
+end
+
+function LavaBlockQuant(
+    data::Lava.LavaArray{UInt8,1},
+    ggml_type::Int32,
+    kind::Int,
+    ne0::Int,
+    nrows::Int,
+    row_bytes::Int,
+)
+    u32 = (data.offset & 3) == 0 && (length(data) & 3) == 0 && length(data) >= 4 ?
+        Lava.GPUArrays.derive(UInt32, data, (length(data) >> 2,), 0) : nothing
+    return LavaBlockQuant(data, u32, ggml_type, kind, ne0, nrows, row_bytes)
 end
 
 Base.size(q::LavaDenseQuant) = (q.nrows, q.ne0)
@@ -732,6 +746,9 @@ function _lq_matmul!(Y, X, q::LavaDenseQuant)
         return _c1_cpu_q4k_matmul!(Y, X, q)
     end
     ntok >= _lq_gemm_min() && return _lq_gemm_prefill!(Y, X, q)
+    if !cpu_order && q isa LavaBlockQuant && _lqf_matmul_dispatch!(Y, X, q)
+        return Y
+    end
     return _lq_gemv!(Y, X, q)
 end
 
@@ -926,3 +943,4 @@ function Gesso.Inference._qgemv_expert!(
 end
 
 include("lava_quant_cpu_order.jl")
+include("lava_quant_fast.jl")
