@@ -62,7 +62,7 @@ else
             vocab_size=vocab,
             intermediate_size=ff,
             head_dim=d_head,
-            rope=_lnf_inf.RoPEPolicy(; theta=7.0e7, interleaved=false),
+            rope=_lnf_inf.RoPEPolicy(; theta=7.0e7, interleaved=true),
             tie_word_embeddings=false,
             rms_norm_eps=1e-5,
             num_loops=n_loops,

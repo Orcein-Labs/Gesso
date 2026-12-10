@@ -869,7 +869,7 @@ end
 `nanbeige` GGUF spec (Nanbeige4.2-3B / Nanbeige4.3-3B looped transformer).
 Runs `block_count` physical Llama-style RMSNorm + SwiGLU + GQA layers
 sequentially `num_loops` times with independent per-pass KV cache slots
-(`num_layers = block_count * num_loops`), NEOX half-split RoPE (`interleaved=false`),
+(`num_layers = block_count * num_loops`), Llama-permuted NORMAL RoPE (`interleaved=true`),
 and optional intermediate loop normalization (`!skip_loop_final_norm`).
 """
 function _spec_from_gguf_nanbeige(kv::AbstractDict, tensor_names)
@@ -914,7 +914,7 @@ function _spec_from_gguf_nanbeige(kv::AbstractDict, tensor_names)
             kind,
             factor,
             rotary_dim=rdim,
-            interleaved=false,
+            interleaved=true,
         ),
         tie_word_embeddings=tied,
         rms_norm_eps=Float64(p("attention.layer_norm_rms_epsilon", 1e-5)),

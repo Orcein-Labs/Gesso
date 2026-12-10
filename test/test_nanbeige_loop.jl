@@ -85,7 +85,7 @@ const _NB = Gesso.Inference
             vocab_size=vocab,
             intermediate_size=ff,
             head_dim=head_dim,
-            rope=_NB.RoPEPolicy(; theta=7.0e7, interleaved=false),
+            rope=_NB.RoPEPolicy(; theta=7.0e7, interleaved=true),
             tie_word_embeddings=false,
             rms_norm_eps=1e-5,
             num_loops=n_loops,
@@ -206,7 +206,7 @@ const _NB = Gesso.Inference
             @test spec.head_dim == 128
             @test spec.vocab_size == 166144
             @test spec.tie_word_embeddings == false
-            @test spec.rope.interleaved == false
+            @test spec.rope.interleaved == true
             @test isapprox(spec.rope.theta, 7.0e7; rtol=1e-6)
 
             hdr = _NB.gguf_header(gguf_path)
