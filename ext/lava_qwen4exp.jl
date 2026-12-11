@@ -98,6 +98,69 @@ function Gesso.Inference.qwen4exp_device_state(dm::LavaQwen4exp)
         Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}())
 end
 
+mutable struct Q4XDeviceReplay
+    T_max::Int
+    T_recorded::Int
+    qkv::Dict{Int, Lava.LavaArray{Float32, 2}}
+    qd::Dict{Int, Lava.LavaArray{Float32, 3}}
+    kd::Dict{Int, Lava.LavaArray{Float32, 3}}
+    vd::Dict{Int, Lava.LavaArray{Float32, 3}}
+    g::Dict{Int, Lava.LavaArray{Float32, 2}}
+    beta::Dict{Int, Lava.LavaArray{Float32, 2}}
+    ple_nrm::Dict{Int, Lava.LavaArray{Float32, 2}}
+end
+
+function Q4XDeviceReplay(T_max::Int=8)
+    return Q4XDeviceReplay(
+        T_max, 0,
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 3}}(),
+        Dict{Int, Lava.LavaArray{Float32, 3}}(),
+        Dict{Int, Lava.LavaArray{Float32, 3}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+    )
+end
+
+function _q4x_replay_buf2!(dct::Dict{Int, Lava.LavaArray{Float32, 2}}, il::Int, d1::Int, d2::Int)
+    cur = get(dct, il, nothing)
+    if cur === nothing || size(cur) != (d1, d2)
+        cur !== nothing && Lava.unsafe_free!(cur)
+        cur = Lava.LavaArray{Float32}(undef, d1, d2)
+        dct[il] = cur
+    end
+    return cur
+end
+
+function _q4x_replay_buf3!(dct::Dict{Int, Lava.LavaArray{Float32, 3}}, il::Int, d1::Int, d2::Int, d3::Int)
+    cur = get(dct, il, nothing)
+    if cur === nothing || size(cur) != (d1, d2, d3)
+        cur !== nothing && Lava.unsafe_free!(cur)
+        cur = Lava.LavaArray{Float32}(undef, d1, d2, d3)
+        dct[il] = cur
+    end
+    return cur
+end
+
+@kernel cpu=false function _q4x_copy_subrows_2d!(dst, src, T_src::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T_src + 1
+    c = (i - 1) ÷ T_src + 1
+    @inbounds dst[t, c] = src[t, c]
+end
+
+@kernel cpu=false function _q4x_copy_subrows_3d!(dst, src, T_src::Int, D2::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T_src + 1
+    r = (i - 1) ÷ T_src
+    h = r % D2 + 1
+    d = r ÷ D2 + 1
+    @inbounds dst[t, h, d] = src[t, h, d]
+end
+
 # --- device weights ---------------------------------------------------------
 
 function _q4x_budget!(dm::LavaQwen4exp, bytes::Integer)
@@ -507,8 +570,8 @@ end
     state[hh, d4, j] = s4
 end
 
-function _q4x_gdn_fast!(out, q, k, v, g, beta, state; l2norm::Bool=true, v_head_tiled::Bool=true)
-    seq, nk, dk = size(q)
+function _q4x_gdn_fast!(out, q, k, v, g, beta, state; l2norm::Bool=true, v_head_tiled::Bool=true, seq::Int=size(q, 1))
+    nk, dk = size(q, 2), size(q, 3)
     nv, dv = size(v, 2), size(v, 3)
     if dk == 128 && Int(Lava.device_subgroup_size()) == 32
         _q4x_gdn_fast_kernel!(KA.get_backend(q))(
@@ -519,6 +582,7 @@ function _q4x_gdn_fast!(out, q, k, v, g, beta, state; l2norm::Bool=true, v_head_
         )
         return out
     end
+    seq == size(q, 1) || error("_q4x_gdn_fast!: partial seq=$seq requires dk==128 fast kernel")
     return _lava_gdn_reference!(out, q, k, v, g, beta, state; l2norm, v_head_tiled)
 end
 
@@ -1140,7 +1204,8 @@ end
 
 # --- blocks -----------------------------------------------------------------
 
-function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res, taps, fc::Int)
+function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res, taps, fc::Int;
+                      gdn_replay::Union{Nothing, Q4XDeviceReplay}=nothing)
     cfg = dm.cpu.cfg
     NE, HC = cfg.n_embd, cfg.n_hc
     p = "blk.$il."
@@ -1153,8 +1218,14 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     qry = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_qry, (T, HC * NE), own), res, NE,
                               _q4x_dev_f32(dm, p * "ple_norm_query.weight"), cfg.eps)
     gate, gated = _q4x_dev_ple_gate(key, qry, val, NE, HC)
-    nrm = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_nrm, (T, HC * NE), own), gated, NE,
+    direct_rep = gdn_replay !== nothing && T == gdn_replay.T_max
+    nrm_dst = direct_rep ? _q4x_replay_buf2!(gdn_replay.ple_nrm, il, T, HC * NE) : _q4x_buf(dm, :ple_nrm, (T, HC * NE), own)
+    nrm = _q4x_dev_group_rms!(nrm_dst, gated, NE,
                               _q4x_dev_f32(dm, p * "ple_norm_conv.weight"), cfg.eps)
+    if gdn_replay !== nothing && !direct_rep
+        dst_rep = _q4x_replay_buf2!(gdn_replay.ple_nrm, il, gdn_replay.T_max, HC * NE)
+        _q4x_run!(_q4x_copy_subrows_2d!, dst_rep, T * HC * NE, dst_rep, nrm, T)
+    end
     k = cfg.ple_kernel
     dil = fc == 2 ? 1 : cfg.ple_ngram
     H = (k - 1) * cfg.ple_ngram
@@ -1178,28 +1249,34 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     return out
 end
 
-function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps, fc::Int)
+function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps, fc::Int;
+                      gdn_replay::Union{Nothing, Q4XDeviceReplay}=nothing)
     cfg = dm.cpu.cfg
     p = "blk.$il."
     T = size(x, 1)
     nk, dk, nv, dv = cfg.ssm_nk, cfg.ssm_dk, cfg.ssm_nv, cfg.ssm_dv
     own = taps === nothing
+    direct_rep = gdn_replay !== nothing && T == gdn_replay.T_max
     xt = (T >= 2 && T < _lq_gemm_min()) ? _lq_get_xt(x) : x
     if haskey(dm.cpu.index, p * "attn_qkv_gate.weight")
         qg = _q4x_dmm(dm, x, p * "attn_qkv_gate.weight", :gdn_qg, own; xt)
         nqkv = 2 * nk * dk + nv * dv
-        qkv = _q4x_buf(dm, :gdn_qkv, (T, nqkv), own)
+        qkv = direct_rep ? _q4x_replay_buf2!(gdn_replay.qkv, il, T, nqkv) : _q4x_buf(dm, :gdn_qkv, (T, nqkv), own)
         z = _q4x_buf(dm, :gdn_z, (T, size(qg, 2) - nqkv), own)
         _q4x_run!(_q4x_col_split_kernel!, qg, T * size(qg, 2), qkv, z, qg, nqkv, T)
     else
         qkv = _q4x_dmm(dm, x, p * "attn_qkv.weight", :gdn_qkv, own; xt)
         z = _q4x_dmm(dm, x, p * "attn_gate.weight", :gdn_z, own; xt)
+        if direct_rep
+            dst_qkv = _q4x_replay_buf2!(gdn_replay.qkv, il, T, size(qkv, 2))
+            copyto!(dst_qkv, 1, qkv, 1, length(qkv))
+        end
     end
     if haskey(dm.cpu.index, p * "ssm_beta_alpha.weight")
         ba = _q4x_dmm(dm, x, p * "ssm_beta_alpha.weight", :gdn_ba, own; xt)
-        beta = _q4x_buf(dm, :gdn_beta, (T, nv), own)
+        beta = direct_rep ? _q4x_replay_buf2!(gdn_replay.beta, il, T, nv) : _q4x_buf(dm, :gdn_beta, (T, nv), own)
         sp = _q4x_buf(dm, :gdn_sp, (T, nv), own)
-        g = _q4x_buf(dm, :gdn_g, (T, nv), own)
+        g = direct_rep ? _q4x_replay_buf2!(gdn_replay.g, il, T, nv) : _q4x_buf(dm, :gdn_g, (T, nv), own)
         _q4x_run!(
             _q4x_gdn_ba_gate_kernel!, ba, T * nv, sp, g, beta, ba,
             _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"), nv, T,
@@ -1213,6 +1290,12 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
         beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
         alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight", :gdn_alpha, own; xt)
         sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
+        if direct_rep
+            dst_b = _q4x_replay_buf2!(gdn_replay.beta, il, T, nv)
+            dst_g = _q4x_replay_buf2!(gdn_replay.g, il, T, nv)
+            copyto!(dst_b, 1, beta, 1, length(beta))
+            copyto!(dst_g, 1, g, 1, length(g))
+        end
     end
     k = cfg.conv_kernel
     C = size(qkv, 2)
@@ -1223,10 +1306,25 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw, newh=newh_tmp)
     copyto!(hist, 1, newh_tmp, 1, (k - 1) * C)
     c = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, C) : craw
-    qd = _q4x_buf(dm, :gdn_qd, (T, nk, dk), own)
-    kd = _q4x_buf(dm, :gdn_kd, (T, nk, dk), own)
-    vd = _q4x_buf(dm, :gdn_vd, (T, nv, dv), own)
+    qd = direct_rep ? _q4x_replay_buf3!(gdn_replay.qd, il, T, nk, dk) : _q4x_buf(dm, :gdn_qd, (T, nk, dk), own)
+    kd = direct_rep ? _q4x_replay_buf3!(gdn_replay.kd, il, T, nk, dk) : _q4x_buf(dm, :gdn_kd, (T, nk, dk), own)
+    vd = direct_rep ? _q4x_replay_buf3!(gdn_replay.vd, il, T, nv, dv) : _q4x_buf(dm, :gdn_vd, (T, nv, dv), own)
     _q4x_run!(_q4x_qkv_silu_split_kernel!, craw, T * C, qd, kd, vd, c, craw, taps !== nothing, T, nk, dk, nv, dv)
+    if gdn_replay !== nothing && !direct_rep
+        Tm = gdn_replay.T_max
+        dqkv = _q4x_replay_buf2!(gdn_replay.qkv, il, Tm, C)
+        dg = _q4x_replay_buf2!(gdn_replay.g, il, Tm, nv)
+        db = _q4x_replay_buf2!(gdn_replay.beta, il, Tm, nv)
+        dqd = _q4x_replay_buf3!(gdn_replay.qd, il, Tm, nk, dk)
+        dkd = _q4x_replay_buf3!(gdn_replay.kd, il, Tm, nk, dk)
+        dvd = _q4x_replay_buf3!(gdn_replay.vd, il, Tm, nv, dv)
+        _q4x_run!(_q4x_copy_subrows_2d!, dqkv, T * C, dqkv, qkv, T)
+        _q4x_run!(_q4x_copy_subrows_2d!, dg, T * nv, dg, g, T)
+        _q4x_run!(_q4x_copy_subrows_2d!, db, T * nv, db, beta, T)
+        _q4x_run!(_q4x_copy_subrows_3d!, dqd, T * nk * dk, dqd, qd, T, nk)
+        _q4x_run!(_q4x_copy_subrows_3d!, dkd, T * nk * dk, dkd, kd, T, nk)
+        _q4x_run!(_q4x_copy_subrows_3d!, dvd, T * nv * dv, dvd, vd, T, nv)
+    end
     state = get!(() -> Lava.LavaArray{Float32}(zeros(Float32, nv, dk, dv)), st.ssm, il)
     core = _q4x_buf(dm, :gdn_core, (T, nv, dv), own)
     _q4x_gdn_fast!(core, qd, kd, vd, g, beta, state; l2norm=true, v_head_tiled=true)
@@ -1425,11 +1523,13 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         taps=nothing, fault::Symbol=:none,
         tap_layers::Union{Nothing, AbstractVector{Int}}=nothing,
         tap_out::Union{Nothing, Ref{Matrix{Float32}}}=nothing,
-        tap_dev_out::Union{Nothing, Ref{Any}}=nothing)
+        tap_dev_out::Union{Nothing, Ref{Any}}=nothing,
+        gdn_replay::Union{Nothing, Q4XDeviceReplay}=nothing)
     cfg = dm.cpu.cfg
     toks = Vector{Int}(tokens)
     T = length(toks)
     T > 0 || error("qwen4exp_forward!: no tokens")
+    gdn_replay === nothing || T <= gdn_replay.T_max || error("qwen4exp_forward!: T=$T exceeds replay T_max=$(gdn_replay.T_max)")
     0 < n_layers <= cfg.n_layer || error("qwen4exp_forward!: n_layers $n_layers out of 1..$(cfg.n_layer)")
     fc = _q4x_fault(fault)
     if any(il -> cfg.attn_layer[il+1] && cfg.compress[il+1] > 0, 0:(n_layers-1)) &&
@@ -1456,13 +1556,13 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         end
         if il in cfg.ple_layers
             old_res = res
-            res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc)
+            res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc; gdn_replay)
             own && Lava.unsafe_free!(old_res)
         end
         cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_attn"; own=own)
         _q4x_dtap!(taps, "hc_mixed-$il", cur)
         cur = cfg.attn_layer[il+1] ? _q4x_dev_attn(dm, st, il, cur, taps) :
-            _q4x_dev_gdn(dm, st, il, cur, taps, fc)
+            _q4x_dev_gdn(dm, st, il, cur, taps, fc; gdn_replay)
         res = own ? _q4x_dev_hc_combine!(res, cfg, res, cur, inj, fc_hc) :
             _q4x_dev_hc_combine(cfg, res, cur, inj, fc_hc)
         _q4x_dtap!(taps, "hc_combine-$il", res)
@@ -1481,6 +1581,7 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
             Lava.unsafe_free!(tap_dev)
         end
     end
+    gdn_replay === nothing || (gdn_replay.T_recorded = T)
     st.pos += T
     return res
 end
@@ -1594,5 +1695,60 @@ function qwen4exp_free_snapshot!(snap::Q4XDeviceSnapshot)
         end
         empty!(dct)
     end
+    return nothing
+end
+
+function qwen4exp_restore_replay!(
+    dm::LavaQwen4exp,
+    st::LavaQwen4expState,
+    snap::Q4XDeviceSnapshot,
+    replay::Q4XDeviceReplay,
+    win_toks::AbstractVector{<:Integer},
+    n_keep::Int,
+)
+    1 <= n_keep <= replay.T_recorded || error("qwen4exp_restore_replay!: invalid n_keep=$n_keep (recorded=$(replay.T_recorded))")
+    qwen4exp_restore!(st, snap)
+    cfg = dm.cpu.cfg
+    nk, dk, nv, dv = cfg.ssm_nk, cfg.ssm_dk, cfg.ssm_nv, cfg.ssm_dv
+    H_gdn = cfg.conv_kernel - 1
+    C_gdn = 2 * nk * dk + nv * dv
+    core_tmp = _q4x_buf(dm, :gdn_core_replay, (replay.T_max, nv, dv), true)
+    hist_gdn = _q4x_buf(dm, :gdn_hist_tmp, (H_gdn, C_gdn), true)
+    H_ple = (cfg.ple_kernel - 1) * cfg.ple_ngram
+    C_ple = cfg.n_hc * cfg.n_embd
+    hist_ple = isempty(cfg.ple_layers) ? nothing : _q4x_buf(dm, :ple_hist_tmp, (H_ple, C_ple), true)
+
+    for il in 0:(cfg.n_layer - 1)
+        if !cfg.attn_layer[il + 1]
+            _q4x_run!(_q4x_hist_kernel!, hist_gdn, H_gdn * C_gdn, hist_gdn, snap.conv[il], replay.qkv[il], H_gdn, n_keep, C_gdn)
+            copyto!(st.conv[il], 1, hist_gdn, 1, H_gdn * C_gdn)
+            _q4x_gdn_fast!(
+                core_tmp, replay.qd[il], replay.kd[il], replay.vd[il],
+                replay.g[il], replay.beta[il], st.ssm[il];
+                l2norm=true, v_head_tiled=true, seq=n_keep,
+            )
+        end
+        if hist_ple !== nothing && il in cfg.ple_layers
+            _q4x_run!(_q4x_hist_kernel!, hist_ple, H_ple * C_ple, hist_ple, snap.ple_conv[il], replay.ple_nrm[il], H_ple, n_keep, C_ple)
+            copyto!(st.ple_conv[il], 1, hist_ple, 1, H_ple * C_ple)
+        end
+    end
+    st.pos = snap.pos + n_keep
+    if !isempty(cfg.ple_layers)
+        n_hist = cfg.ple_ngram - 1
+        toks_all = vcat(snap.ple_tokens, @view(win_toks[1:n_keep]))
+        st.host.ple_tokens = toks_all[(end - n_hist + 1):end]
+    end
+    return st
+end
+
+function qwen4exp_free_replay!(replay::Q4XDeviceReplay)
+    for dct in (replay.qkv, replay.qd, replay.kd, replay.vd, replay.g, replay.beta, replay.ple_nrm)
+        for v in values(dct)
+            Lava.unsafe_free!(v)
+        end
+        empty!(dct)
+    end
+    replay.T_recorded = 0
     return nothing
 end
