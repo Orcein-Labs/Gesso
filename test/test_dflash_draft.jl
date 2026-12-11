@@ -40,7 +40,7 @@ function _dft_layer(s; dim=8)
     )
 end
 
-function _dft_toy(; ctx=32, target=nothing, n_in=16, window=6)
+function _dft_toy(; ctx=32, target=nothing, n_in=16, window=6, causal=false)
     dim = target === nothing ? 8 : target.model.embedding.dim
     vocab = target === nothing ? 20 : size(target.embedding.storage, 1)
     rank = 3
@@ -73,6 +73,7 @@ function _dft_toy(; ctx=32, target=nothing, n_in=16, window=6)
         top_k=4,
         rank,
         window,
+        causal,
         theta=1e4,
         n_heads=2,
         n_kv_heads=1,
@@ -248,6 +249,37 @@ end
     end
     # the small window cuts context rows, so the two differ
     @test !isapprox(outs[1], outs[2]; atol=1e-6)
+end
+
+@testset "DFlash attention: causal=true masks future block tokens" begin
+    X = _dft_x(10)
+    L, B, d = 11, 4, 4
+    q = _dft_w(31, B, 8)
+    kb = _dft_w(32, B, 4)
+    vb = _dft_w(33, B, 4)
+    m = _dft_toy(; window=100, causal=true)
+    Gesso.Inference.dflash_rows!(m, 1, X)
+    out = Gesso.Inference._dflash_block_attn(m, 1, q, kb, vb, L)
+    @test Gesso.Inference._dflash_block_attn(m, 1, q, kb, vb, L; threaded=true) == out
+    ref = zeros(Float64, B, 8)
+    for i in 1:B, hd in 1:2
+        qv = q[i, ((hd-1)*d+1):(hd*d)]
+        keys = Vector{Float64}[]
+        vals = Vector{Float64}[]
+        for r in 1:(L-1)
+            push!(keys, m.kc[1][:, 1, r])
+            push!(vals, m.vc[1][:, 1, r])
+        end
+        for j in 1:i
+            push!(keys, kb[j, :])
+            push!(vals, vb[j, :])
+        end
+        s = [sum(qv .* k) / sqrt(d) for k in keys]
+        w = exp.(s .- maximum(s))
+        w ./= sum(w)
+        ref[i, ((hd-1)*d+1):(hd*d)] = sum(w[z] .* vals[z] for z in eachindex(w))
+    end
+    @test isapprox(out, ref; rtol=1e-5, atol=1e-6)
 end
 
 # Draft source over a DFlash drafter, as scripts/saluki_dflash_source.jl does it.

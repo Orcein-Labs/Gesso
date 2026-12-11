@@ -1037,6 +1037,18 @@ function _q4x_dev_hc_combine!(y::Lava.LavaArray, cfg::Gesso.Inference.Qwen4expCo
     return y
 end
 
+@kernel cpu=false function _q4x_hc_mean_kernel!(dst, src, off_col::Int, T::Int, NE::Int, HC::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    t = (i - 1) % T + 1
+    c = (i - 1) ÷ T + 1
+    acc = 0.0f0
+    for s in 0:(HC - 1)
+        acc += src[t, c + NE * s]
+    end
+    dst[t, off_col + c] = acc * (1.0f0 / Float32(HC))
+end
+
 function _q4x_dev_hc_combine(cfg::Gesso.Inference.Qwen4expConfig, res, out, inj, fc::Int=0)
     NE, HC = cfg.n_embd, cfg.n_hc
     T = size(res, 1)
@@ -1397,7 +1409,9 @@ n_embd). `taps` receives host Matrix{Float32} copies under the CPU names.
 """
 function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expState,
         tokens::AbstractVector{<:Integer}; n_layers::Int=dm.cpu.cfg.n_layer,
-        taps=nothing, fault::Symbol=:none)
+        taps=nothing, fault::Symbol=:none,
+        tap_layers::Union{Nothing, AbstractVector{Int}}=nothing,
+        tap_out::Union{Nothing, Ref{Matrix{Float32}}}=nothing)
     cfg = dm.cpu.cfg
     toks = Vector{Int}(tokens)
     T = length(toks)
@@ -1415,7 +1429,16 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         Lava.LavaArray{Float32}(Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks))
     fc_hc = fc == 3 || fc == 4 ? fc : 0
     own = taps === nothing
+    tap_dev = (tap_layers !== nothing && !isempty(tap_layers)) ?
+        Lava.LavaArray{Float32}(undef, T, length(tap_layers) * cfg.n_embd) : nothing
     for il in 0:(n_layers-1)
+        if tap_dev !== nothing && tap_layers !== nothing
+            k = findfirst(==(il), tap_layers)
+            if k !== nothing
+                _q4x_run!(_q4x_hc_mean_kernel!, tap_dev, T * cfg.n_embd,
+                          tap_dev, res, (k - 1) * cfg.n_embd, T, cfg.n_embd, cfg.n_hc)
+            end
+        end
         if il in cfg.ple_layers
             old_res = res
             res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc)
@@ -1435,6 +1458,10 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         _q4x_dtap!(taps, "l_last-$il", res)
     end
     own && pemb !== nothing && Lava.unsafe_free!(pemb)
+    if tap_dev !== nothing
+        tap_out !== nothing && (tap_out[] = Array(tap_dev))
+        Lava.unsafe_free!(tap_dev)
+    end
     st.pos += T
     return res
 end

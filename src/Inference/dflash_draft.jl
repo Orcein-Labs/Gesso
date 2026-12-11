@@ -131,6 +131,7 @@ mutable struct DFlashDraft{Tgt, L, FC, EN, ON, SH, SP, SS, C, Z}
     top_k::Int
     rank::Int
     window::Int
+    causal::Bool
     eps::Float64
     theta::Float64
     n_heads::Int
@@ -169,6 +170,7 @@ function DFlashDraft(
     top_k::Int,
     rank::Int,
     window::Int,
+    causal::Bool=false,
     eps::Real=1e-6,
     theta::Real=1e7,
     n_heads::Int,
@@ -272,6 +274,7 @@ function DFlashDraft(
         top_k,
         rank,
         window,
+        causal,
         Float64(eps),
         Float64(theta),
         n_heads,
@@ -368,6 +371,7 @@ function load_dflash_draft(
     target_layers = collect(Int, tl)
     n_target = length(target_layers)
     window = Int(meta("dflash.attention.sliding_window", "dflash.sliding_window"))
+    causal = Bool(get(kv, "dflash.attention.causal", false))
     mask = Int(meta("tokenizer.ggml.mask_token_id", "dflash.mask_token_id"))
 
     info_by = Dict(info.name => info for info in hdr.tensors)
@@ -430,6 +434,7 @@ function load_dflash_draft(
         top_k,
         rank,
         window,
+        causal,
         eps,
         theta,
         n_heads,
@@ -676,11 +681,10 @@ end
 # Zero-alloc block forward into `m.scratch.t_norm[1:B, :]`.
 # Returns `(t_view, logits_view)` where `logits_view` reads `m.shortlist` if set
 # or lazily allocated `m.scratch.logits_full` otherwise (unless `force_full=true`).
-function _dflash_block!(
+function _dflash_block_hidden!(
     m::DFlashDraft,
     ids::AbstractVector{Int},
-    n_draft::Int;
-    force_full::Bool=false,
+    n_draft::Int,
 )
     (; target, eps) = m
     sc = m.scratch
@@ -748,17 +752,30 @@ function _dflash_block!(
 
     t_norm = view(sc.t_norm, 1:B, 1:dim)
     _df_rmsnorm_rows!(t_norm, inpL, m.output_norm, eps)
+    return t_norm
+end
+
+function _dflash_block!(
+    m::DFlashDraft,
+    ids::AbstractVector{Int},
+    n_draft::Int;
+    force_full::Bool=false,
+)
+    t_norm = _dflash_block_hidden!(m, ids, n_draft)
+    B = n_draft + 1
+    dim = m.fc.shape[1]
     t_draft = view(t_norm, 2:B, 1:dim)
     if !force_full && m.shortlist !== nothing
         lg = _shortlist_logits!(m.shortlist, t_draft)
         return t_norm, lg
     end
-    vocab = target.lm_head.shape[1]
+    vocab = m.target.lm_head.shape[1]
+    sc = m.scratch
     if sc.logits_full === nothing || size(sc.logits_full, 1) < n_draft || size(sc.logits_full, 2) != vocab
         sc.logits_full = zeros(Float32, max(m.block_size - 1, n_draft), vocab)
     end
     lg = view(sc.logits_full::Matrix{Float32}, 1:n_draft, 1:vocab)
-    _dflash_proj!(m, lg, t_draft, target.lm_head)
+    _dflash_proj!(m, lg, t_draft, m.target.lm_head)
     return t_norm, lg
 end
 
@@ -788,6 +805,7 @@ struct _DFlashAttnRunner{QT, KT, VT, OT}
     nh::Int
     group::Int
     win::Int
+    causal::Bool
     scale::Float32
 end
 
@@ -805,6 +823,7 @@ function (r::_DFlashAttnRunner)(js)
     nh = r.nh
     group = r.group
     win = r.win
+    causal = r.causal
     scale = r.scale
     @inbounds for job in js
         i = div(job - 1, nh) + 1
@@ -812,6 +831,7 @@ function (r::_DFlashAttnRunner)(js)
         kvh = div(hd - 1, group) + 1
         qp = L + i - 2
         r_lo = max(1, qp - win + 2)
+        j_hi = causal ? i : B
         nk = 0
         for row in r_lo:(L-1)
             nk += 1
@@ -821,7 +841,7 @@ function (r::_DFlashAttnRunner)(js)
             end
             attn_sc[nk, job] = s * scale
         end
-        for j in 1:B
+        for j in 1:j_hi
             nk += 1
             s = 0.0f0
             @simd for e in 1:d
@@ -849,7 +869,7 @@ function (r::_DFlashAttnRunner)(js)
                 outt[e, hd, i] += w * vc[e, kvh, row]
             end
         end
-        for j in 1:B
+        for j in 1:j_hi
             z += 1
             w = Float32(attn_sc[z, job] * inv_tot)
             @simd for e in 1:d
@@ -891,14 +911,14 @@ function _dflash_block_attn!(
             sc.attn_sc = zeros(Float64, max(nmax, size(sc.attn_sc, 1)), max(jobs, size(sc.attn_sc, 2)))
         end
         attn_sc = sc.attn_sc
-        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, scale, nmax, jobs, threaded)
+        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, m.causal, scale, nmax, jobs, threaded)
     else
         qt = Array{Float32, 3}(undef, d, nh, B)
         kt = Array{Float32, 3}(undef, d, nkv, B)
         vt = Array{Float32, 3}(undef, d, nkv, B)
         outt = Array{Float32, 3}(undef, d, nh, B)
         attn_sc = zeros(Float64, nmax, jobs)
-        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, scale, nmax, jobs, threaded)
+        _dflash_attn_exec!(out_mat, qt, kt, vt, outt, attn_sc, kc, vc, q, kb, vb, L, B, d, nh, nkv, group, m.window, m.causal, scale, nmax, jobs, threaded)
     end
     return out_mat
 end
@@ -922,6 +942,7 @@ function _dflash_attn_exec!(
     nkv::Int,
     group::Int,
     win::Int,
+    causal::Bool,
     scale::Float32,
     nmax::Int,
     jobs::Int,
@@ -938,7 +959,7 @@ function _dflash_attn_exec!(
         end
     end
     fill!(outt, 0.0f0)
-    runner = _DFlashAttnRunner(qt, kt, vt, outt, attn_sc, kc, vc, L, B, d, nh, group, win, scale)
+    runner = _DFlashAttnRunner(qt, kt, vt, outt, attn_sc, kc, vc, L, B, d, nh, group, win, causal, scale)
     if something(threaded, _attention_rows_threaded(jobs, nmax * d))
         _attention_rows!(runner, jobs)
     else
@@ -1009,20 +1030,18 @@ so context rows must cover those. The block is `[ids[end], mask, ...]`, sized
 caches are left as they were. Returns an empty vector if fewer than `n_min`
 ids pass the `p_min` gate.
 """
-function dflash_draft!(
+function dflash_draft_logits!(
     m::DFlashDraft,
     ids::AbstractVector{Int},
-    k::Int;
+    t_norm::AbstractMatrix,
+    lg::AbstractMatrix;
     p_min::Real=0.0,
     n_min::Int=0,
 )
     L = length(ids)
-    L >= 1 || error("dflash_draft!: no ids")
-    m.have >= L - 1 || error("dflash_draft!: context rows end at $(m.have), need $(L - 1)")
-    n_draft = min(k, m.block_size - 1, m.ctx - L)
+    n_draft = size(lg, 1)
     n_draft <= 0 && return Int[]
     sc = m.scratch
-    t_norm, lg = _dflash_block!(m, ids, n_draft)
     vocab_ids = m.shortlist === nothing ? nothing : m.shortlist.ids
     K = min(m.top_k, size(lg, 2))
     K <= 0 && return Int[]
@@ -1092,6 +1111,22 @@ function dflash_draft!(
     end
     n_out < n_min && return Int[]
     return sc.out_ids[1:n_out]
+end
+
+function dflash_draft!(
+    m::DFlashDraft,
+    ids::AbstractVector{Int},
+    k::Int;
+    p_min::Real=0.0,
+    n_min::Int=0,
+)
+    L = length(ids)
+    L >= 1 || error("dflash_draft!: no ids")
+    m.have >= L - 1 || error("dflash_draft!: context rows end at $(m.have), need $(L - 1)")
+    n_draft = min(k, m.block_size - 1, m.ctx - L)
+    n_draft <= 0 && return Int[]
+    t_norm, lg = _dflash_block!(m, ids, n_draft)
+    return dflash_draft_logits!(m, ids, t_norm, lg; p_min, n_min)
 end
 
 """
