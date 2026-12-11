@@ -368,7 +368,7 @@ _lhot_upload!(pool, slot::Int, src::Ptr{UInt8}, nbytes::Int) =
 # and a pool sized at an earlier decode token, after a shorter prefill, leaves
 # a longer one too little room. Scores are kept for the restore.
 function _lhot_suspend!()
-    any(h -> h.live && h.nslots > 0, values(_LHOT)) || return false
+    any(h -> h.live && h.nslots > 0, values(_LHOT)) || (_LHOT_MISS_SLAB[] === nothing && return false)
     # A decode token's hit GEMVs may still be queued against the pools.
     KA.synchronize(KALava())
     for hot in values(_LHOT)
@@ -383,6 +383,7 @@ function _lhot_suspend!()
         hot.live = false
         hot.ema_hit = 0.0f0
     end
+    _lhot_free_miss_slab!()
     _LHOT_BUDGET[] = -1
     _LHOT_LEFT[] = 0
     _LHOT_PENDING[] = 0
@@ -769,6 +770,11 @@ mutable struct _LhotWinScratch
     u_masks::Vector{UInt32}
     wt_flat::Vector{Float32}
     plan_buf::Vector{UInt32}
+    miss_uid::Vector{Int}
+    m_experts::Vector{Int}
+    m_masks::Vector{UInt32}
+    m_wt_flat::Vector{Float32}
+    miss_plan_buf::Vector{UInt32}
     fill_slots::Vector{Int}
     fill_experts::Vector{Int}
     miss_y::Dict{Int,Matrix{Float32}}
@@ -778,12 +784,76 @@ mutable struct _LhotWinScratch
 end
 
 const _LHOT_WIN_SCRATCH = _LhotWinScratch(
-    Bool[], Bool[], Int[], Int32[], UInt32[], Float32[], UInt32[], Int[], Int[],
+    Bool[], Bool[], Int[], Int32[], UInt32[], Float32[], UInt32[],
+    Int[], Int[], UInt32[], Float32[], UInt32[], Int[], Int[],
     Dict{Int,Matrix{Float32}}(), Dict{Tuple{Int,Int},Matrix{Int}}(),
     Dict{Tuple{Int,Int},Matrix{Float32}}(), Dict{Int,Vector{Bool}}(),
 )
 
 const _LHOT_PLAN_BAR = Ref{Any}(nothing)
+const _LHOT_MISS_SLOTS = 24
+
+mutable struct _LhotMissSlab
+    pg::Lava.LavaArray{UInt8,1}
+    pu::Lava.LavaArray{UInt8,1}
+    pd::Lava.LavaArray{UInt8,1}
+    cap_bg::Int
+    cap_bu::Int
+    cap_bd::Int
+    plan_bar::Lava.LavaArray{UInt32,1}
+    plan_cap::Int
+    staging_vk::Lava.VkManagedBuffer
+    stage_cap::Int
+end
+const _LHOT_MISS_SLAB = Ref{Union{Nothing,_LhotMissSlab}}(nothing)
+
+_lhot_slab_u8(n::Int) = Lava.LavaArray{UInt8}(undef, n; scratch=true)
+_lhot_slab_u32(n::Int) = Lava.LavaArray{UInt32}(undef, n; unified=true)
+
+function _lhot_free_miss_slab!()
+    s = _LHOT_MISS_SLAB[]
+    s === nothing && return nothing
+    _LHOT_MISS_SLAB[] = nothing
+    KA.synchronize(KALava())
+    for arr in (s.pg, s.pu, s.pd, s.plan_bar)
+        Lava.unsafe_free!(arr)
+    end
+    Lava.vk_free!(s.staging_vk)
+    return nothing
+end
+
+function _lhot_miss_slab(gate, up, down, need_plan::Int)
+    bg, bu, bd = gate.bytes_per_expert, up.bytes_per_expert, down.bytes_per_expert
+    cur = _LHOT_MISS_SLAB[]
+    if cur !== nothing && cur.cap_bg >= bg && cur.cap_bu >= bu && cur.cap_bd >= bd && cur.plan_cap >= need_plan
+        return cur
+    end
+    max_bg, max_bu, max_bd = bg, bu, bd
+    for h in values(_LHOT)
+        max_bg = max(max_bg, h.gate.bytes_per_expert)
+        max_bu = max(max_bu, h.up.bytes_per_expert)
+        max_bd = max(max_bd, h.down.bytes_per_expert)
+    end
+    if cur !== nothing
+        max_bg = max(max_bg, cur.cap_bg)
+        max_bu = max(max_bu, cur.cap_bu)
+        max_bd = max(max_bd, cur.cap_bd)
+        need_plan = max(need_plan, cur.plan_cap)
+        _lhot_free_miss_slab!()
+    end
+    plan_cap = max(need_plan, _LHOT_MISS_SLOTS * (2 + 16))
+    stage_cap = _LHOT_MISS_SLOTS * (max_bg + max_bu + max_bd)
+    ctx = KALava().dispatch_bq.ctx::Lava.VkContext
+    bq = ctx.default_bq
+    pg = _lhot_slab_u8(_LHOT_MISS_SLOTS * max_bg)
+    pu = _lhot_slab_u8(_LHOT_MISS_SLOTS * max_bu)
+    pd = _lhot_slab_u8(_LHOT_MISS_SLOTS * max_bd)
+    plan_bar = _lhot_slab_u32(plan_cap)
+    staging_vk = Lava.host_buffer(bq, stage_cap)
+    slab = _LhotMissSlab(pg, pu, pd, max_bg, max_bu, max_bd, plan_bar, plan_cap, staging_vk, stage_cap)
+    _LHOT_MISS_SLAB[] = slab
+    return slab
+end
 
 function _lhot_win_plan_buf(need_elems::Int)
     cur = _LHOT_PLAN_BAR[]
@@ -803,7 +873,7 @@ function _lhot_win_plan_buf(need_elems::Int)
     return cur::Lava.LavaArray{UInt32,1}
 end
 
-function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int)
+function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int, max_mu::Int)
     s = _LHOT_WIN_SCRATCH
     length(s.cpu_mask) < n_exp && resize!(s.cpu_mask, n_exp)
     length(s.live) < T && resize!(s.live, T)
@@ -814,6 +884,13 @@ function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int)
     length(s.wt_flat) < need_wt && resize!(s.wt_flat, need_wt)
     need_plan = 2 * max_u + need_wt
     length(s.plan_buf) < need_plan && resize!(s.plan_buf, need_plan)
+    length(s.miss_uid) < n_exp && resize!(s.miss_uid, n_exp)
+    length(s.m_experts) < max_mu && resize!(s.m_experts, max_mu)
+    length(s.m_masks) < max_mu && resize!(s.m_masks, max_mu)
+    need_mwt = max_mu * T
+    length(s.m_wt_flat) < need_mwt && resize!(s.m_wt_flat, need_mwt)
+    need_mplan = min(max_mu, _LHOT_MISS_SLOTS) * (2 + T)
+    length(s.miss_plan_buf) < need_mplan && resize!(s.miss_plan_buf, need_mplan)
     max_fill = T * 16
     length(s.fill_slots) < max_fill && resize!(s.fill_slots, max_fill)
     length(s.fill_experts) < max_fill && resize!(s.fill_experts, max_fill)
@@ -1740,29 +1817,36 @@ end
     end
 end
 
-function _lhot_launch_win!(hits_gpu, xt, hot::_LavaHotLayer, plan_dev, nu::Int, T::Int)
-    pg, pu, pd = hot.pg, hot.pu, hot.pd
-    h = pg.ne0
-    ff = pg.ne1
+@kernel cpu=false function _lhot_add_inplace_kernel!(dst, src, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    @inbounds dst[i] += src[i]
+end
+
+function _lhot_launch_win_raw!(
+    dst_gpu, xt, pg_data, pu_data, pd_data,
+    ggml_g::Int32, ggml_u::Int32, ggml_d::Int32,
+    h::Int, ff::Int, bpe_g::Int, bpe_u::Int, bpe_d::Int,
+    plan_dev, nu::Int, T::Int,
+)
     tb = _lq_tables()
     be = Lava.KernelAbstractions.get_backend(xt)
-    kg = _lq_expert_kind(pg.ggml_type)
-    ku = _lq_expert_kind(pu.ggml_type)
-    kd = _lq_expert_kind(pd.ggml_type)
+    kg = _lq_expert_kind(ggml_g)
+    ku = _lq_expert_kind(ggml_u)
+    kd = _lq_expert_kind(ggml_d)
     A = _lq_scratch(Float32, :lhot_win_a, (cld(nu, 16) * 16 * T * ff,))
-    bpe_g, bpe_u, bpe_d = pg.bytes_per_expert, pu.bytes_per_expert, pd.bytes_per_expert
     rb_g, rb_u, rb_d = bpe_g ÷ ff, bpe_u ÷ ff, bpe_d ÷ h
     rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
     vkg, vku, vkd = _lq_spec_val(kg), _lq_spec_val(ku), _lq_spec_val(kd)
     vcb = Val(8)
     if kg == _LQ_KIND_IQ4_XS && ku == _LQ_KIND_IQ4_XS && h % 256 == 0
         _lhot_win_gu_iq4xs4_warp_k!(be)(
-            A, pg.data, pu.data, xt, plan_dev, tb.kv, h, ff, bpe_g, bpe_u, rb_g, rb_u, nu, T, vcb;
+            A, pg_data, pu_data, xt, plan_dev, tb.kv, h, ff, bpe_g, bpe_u, rb_g, rb_u, nu, T, vcb;
             ndrange=_LQ8_LANES * cld(ff * nu, rpw), workgroupsize=(_LQ8_LANES,),
         )
     else
         _lhot_win_gateup_warp_k!(be)(
-            A, pg.data, pu.data, xt, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
+            A, pg_data, pu_data, xt, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
             kg, ku, h, ff, bpe_g, bpe_u, rb_g, rb_u, nu, T, vcb, vkg, vku;
             ndrange=_LQ8_LANES * cld(ff * nu, rpw), workgroupsize=(_LQ8_LANES,),
         )
@@ -1770,26 +1854,36 @@ function _lhot_launch_win!(hits_gpu, xt, hot::_LavaHotLayer, plan_dev, nu::Int, 
     vt = T == 1 ? Val(1) : T <= 4 ? Val(4) : T <= 8 ? Val(8) : Val(16)
     nku = T == 1 ? 1 : 4
     vku_split = nku == 4 ? Val(4) : Val(1)
-    dn_dst = nku > 1 ? _lq_scratch(Float32, :lhot_dn_sk, (h * nku * T,)) : hits_gpu
+    dn_dst = nku > 1 ? _lq_scratch(Float32, :lhot_dn_sk, (h * nku * T,)) : dst_gpu
     if kd == _LQ_KIND_IQ4_XS && ff % 256 == 0
         _lhot_win_dn_iq4xs4_warp_k!(be)(
-            dn_dst, pd.data, A, plan_dev, tb.kv, ff, h, bpe_d, rb_d, nu, T, vt, vku_split;
+            dn_dst, pd_data, A, plan_dev, tb.kv, ff, h, bpe_d, rb_d, nu, T, vt, vku_split;
             ndrange=_LQ8_LANES * cld(h * nku, rpw), workgroupsize=(_LQ8_LANES,),
         )
     else
         _lhot_win_down_warp_k!(be)(
-            dn_dst, pd.data, A, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
+            dn_dst, pd_data, A, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
             kd, ff, h, bpe_d, rb_d, nu, T, vt, vku_split, vkd;
             ndrange=_LQ8_LANES * cld(h * nku, rpw), workgroupsize=(_LQ8_LANES,),
         )
     end
     if nku > 1
         _lhot_dn_reduce_kernel!(be)(
-            hits_gpu, dn_dst, T, h, vku_split;
+            dst_gpu, dn_dst, T, h, vku_split;
             ndrange=T * h, workgroupsize=(256,),
         )
     end
-    return hits_gpu
+    return dst_gpu
+end
+
+function _lhot_launch_win!(hits_gpu, xt, hot::_LavaHotLayer, plan_dev, nu::Int, T::Int)
+    pg, pu, pd = hot.pg, hot.pu, hot.pd
+    return _lhot_launch_win_raw!(
+        hits_gpu, xt, pg.data, pu.data, pd.data,
+        pg.ggml_type, pu.ggml_type, pd.ggml_type,
+        pg.ne0, pg.ne1, pg.bytes_per_expert, pu.bytes_per_expert, pd.bytes_per_expert,
+        plan_dev, nu, T,
+    )
 end
 
 """
@@ -1832,7 +1926,8 @@ function _lhot_moe_window!(
     end
     n_exp = gate.n_exp
     max_u = min(T * n_used, hot.nslots)
-    ws = _lhot_win_scratch(T, h, n_exp, hot.nslots, max(1, max_u))
+    max_mu = min(T * n_used, n_exp)
+    ws = _lhot_win_scratch(T, h, n_exp, hot.nslots, max(1, max_u), max(1, max_mu))
     if size(hot.experts, 1) != n_used || size(hot.experts, 2) < T
         hot.experts = Matrix{Int}(undef, n_used, max(T, 16))
         hot.wts = Matrix{Float32}(undef, n_used, max(T, 16))
@@ -1862,10 +1957,12 @@ function _lhot_moe_window!(
         return false, false
     end
 
-    # Classify hits (by current slot_of BEFORE fills modify residency) & misses
+    # Classify hits (by current slot_of BEFORE fills modify residency) & unique misses
     fill!(view(ws.cpu_mask, 1:n_exp), false)
     fill!(view(ws.slot_uid, 1:hot.nslots), 0)
+    fill!(view(ws.miss_uid, 1:n_exp), 0)
     nu = 0
+    mu = 0
     nh_picks = 0
     nm_picks = 0
     hot.win_count += 1
@@ -1898,6 +1995,19 @@ function _lhot_moe_window!(
             else
                 nm_picks += 1
                 ws.cpu_mask[e] = true
+                uid = ws.miss_uid[e]
+                if uid == 0
+                    mu += 1
+                    uid = mu
+                    ws.miss_uid[e] = uid
+                    ws.m_experts[uid] = e
+                    ws.m_masks[uid] = UInt32(0)
+                    for tt in 1:T
+                        ws.m_wt_flat[(uid-1)*T+tt] = 0.0f0
+                    end
+                end
+                ws.m_masks[uid] |= UInt32(1) << UInt32(t - 1)
+                ws.m_wt_flat[(uid-1)*T+t] = wts[k, t]
             end
         end
     end
@@ -1906,9 +2016,10 @@ function _lhot_moe_window!(
     win_hr = Float32(nh_picks) / Float32(max(1, nh_picks + nm_picks))
     hot.ema_hit = w == 1 ? win_hr : (0.85f0 * hot.ema_hit + 0.15f0 * win_hr)
 
-    # Download xh ONLY when misses exist and xh was skipped via pre_route, BEFORE
-    # overlap() + hot-expert kernels enqueue onto the GPU queue so CPU/GPU overlap cleanly.
-    xh_m = (nm_picks > 0 && xh === nothing) ? Array(x) : xh
+    use_gpu_miss = nm_picks > 0 && _lhot_eligible(gate, up, down)
+
+    # Download xh ONLY when CPU fallback misses run (GPU miss keeps x on device).
+    xh_m = (nm_picks > 0 && !use_gpu_miss && xh === nothing) ? Array(x) : xh
 
     # Upload window hit plan to BAR-mapped buffer while queue is idle
     plan_dev = nothing
@@ -1928,6 +2039,8 @@ function _lhot_moe_window!(
             :upload, plan_dev.buf[], Ptr{UInt8}(pointer(ws.plan_buf)), plan_len * 4;
             offset=plan_dev.offset,
         )
+    end
+    if nu > 0 || use_gpu_miss
         if xt === nothing
             if T <= 1
                 xt_dev = x
@@ -1943,15 +2056,81 @@ function _lhot_moe_window!(
         end
     end
 
-    # Queue shared expert (overlap) + GPU hit experts and flush non-blocking so GPU runs in parallel
+    # Queue shared expert (overlap) + GPU hit experts and flush non-blocking
     overlap === nothing || overlap()
     if nu > 0
         _lhot_launch_win!(hits_gpu, xt_dev, hot, plan_dev, nu, T)
     end
-    Lava.submit!(KALava().dispatch_bq)
+    if overlap !== nothing || nu > 0
+        Lava.submit!(KALava().dispatch_bq)
+    end
 
-    # Concurrently compute CPU miss experts while GPU executes shexp + hot hit experts
-    if nm_picks > 0
+    # Execute miss experts: GPU shared 24-slot scratch slab via _lhot_launch_win_raw!
+    if nm_picks > 0 && use_gpu_miss
+        slab = _lhot_miss_slab(gate, up, down, min(mu, _LHOT_MISS_SLOTS) * (2 + T))
+        bg, bu, bd = gate.bytes_per_expert, up.bytes_per_expert, down.bytes_per_expert
+        be_g = KA.get_backend(x)
+        bq = (slab.pg.buf[].ctx::Lava.VkContext).default_bq
+        stage = _LHOT_STAGE[]
+        need_stage = min(mu, _LHOT_MISS_SLOTS) * (bg + bu + bd)
+        length(stage) < need_stage && resize!(stage, need_stage)
+        c0 = 1
+        while c0 <= mu
+            c1 = min(mu, c0 + _LHOT_MISS_SLOTS - 1)
+            chunk = c1 - c0 + 1
+            off_u_st = chunk * bg
+            off_d_st = off_u_st + chunk * bu
+            GC.@preserve gate up down stage begin
+                for j in 0:(chunk - 1)
+                    e = ws.m_experts[c0 + j]
+                    unsafe_copyto!(pointer(stage, j * bg + 1), pointer(gate.data, I._quant_expert_off0(gate, e) + 1), bg)
+                    unsafe_copyto!(pointer(stage, off_u_st + j * bu + 1), pointer(up.data, I._quant_expert_off0(up, e) + 1), bu)
+                    unsafe_copyto!(pointer(stage, off_d_st + j * bd + 1), pointer(down.data, I._quant_expert_off0(down, e) + 1), bd)
+                end
+            end
+            @inbounds for j in 1:chunk
+                uid = c0 + j - 1
+                ws.miss_plan_buf[j] = UInt32(j)
+                ws.miss_plan_buf[chunk + j] = ws.m_masks[uid]
+                base_src = (uid - 1) * T
+                base_dst = 2 * chunk + (j - 1) * T
+                for tt in 1:T
+                    ws.miss_plan_buf[base_dst + tt] = reinterpret(UInt32, ws.m_wt_flat[base_src + tt])
+                end
+            end
+            plan_len = chunk * (2 + T)
+            tot_bytes = chunk * (bg + bu + bd)
+            (bq.active_batch !== nothing || !isempty(bq.in_flight)) && Lava.flush!(bq, bq.device)
+            GC.@preserve ws begin
+                if slab.plan_bar.buf[].mapped_ptr != Ptr{UInt8}(0)
+                    unsafe_copyto!(Ptr{UInt8}(slab.plan_bar.buf[].mapped_ptr + slab.plan_bar.offset),
+                                   Ptr{UInt8}(pointer(ws.miss_plan_buf)), plan_len * 4)
+                else
+                    Lava.copy_buffer!(:upload, slab.plan_bar.buf[], Ptr{UInt8}(pointer(ws.miss_plan_buf)), plan_len * 4;
+                                      offset=slab.plan_bar.offset)
+                end
+            end
+            GC.@preserve stage unsafe_copyto!(slab.staging_vk.mapped_ptr, pointer(stage), tot_bytes)
+            pg_m = slab.pg.buf[]; pu_m = slab.pu.buf[]; pd_m = slab.pd.buf[]
+            Lava.cmd_copy_buffer!(bq, slab.staging_vk, pg_m, chunk * bg;
+                                  src_off=0, dst_off=pg_m.pool_offset + slab.pg.offset)
+            Lava.cmd_copy_buffer!(bq, slab.staging_vk, pu_m, chunk * bu;
+                                  src_off=off_u_st, dst_off=pu_m.pool_offset + slab.pu.offset)
+            Lava.cmd_copy_buffer!(bq, slab.staging_vk, pd_m, chunk * bd;
+                                  src_off=off_d_st, dst_off=pd_m.pool_offset + slab.pd.offset)
+            dst_chunk = c0 == 1 ? miss_gpu : _lq_scratch(Float32, :lhot_miss_tmp, (T, h))
+            _lhot_launch_win_raw!(
+                dst_chunk, xt_dev, slab.pg, slab.pu, slab.pd,
+                Int32(gate.ggml_type), Int32(up.ggml_type), Int32(down.ggml_type),
+                h, gate.ne1, bg, bu, bd, slab.plan_bar, chunk, T,
+            )
+            if c0 > 1
+                _lhot_add_inplace_kernel!(be_g)(miss_gpu, dst_chunk, T * h; ndrange=T * h, workgroupsize=(256,))
+            end
+            c1 < mu && Lava.submit!(bq)
+            c0 = c1 + 1
+        end
+    elseif nm_picks > 0
         xh_use = xh_m::Matrix{Float32}
         if T == 1
             nm1 = 0
@@ -2028,9 +2207,12 @@ function _lhot_moe_window!(
     else
         _lava_host_hold!()
     end
-    # Plan & DMA-fill missed slots AFTER GPU submit + CPU miss execution so host
+    # Plan & DMA-fill missed slots AFTER GPU submit + miss execution so host
     # expert byte gathering never stalls GPU hit/shexp overlap.
-    nm_picks > 0 && _lhot_plan_window!(hot, ws, T, n_used)
+    if nm_picks > 0
+        use_gpu_miss && Lava.submit!(KALava().dispatch_bq)
+        _lhot_plan_window!(hot, ws, T, n_used)
+    end
     return nu > 0, nm_picks > 0
 end
 
@@ -2059,6 +2241,7 @@ function release_lava_hot_experts!()
         end
     end
     empty!(_LHOT)
+    _lhot_free_miss_slab!()
     _LHOT_STAGE[] = UInt8[]
     if _LHOT_PLAN_BAR[] !== nothing
         Lava.unsafe_free!(_LHOT_PLAN_BAR[])
