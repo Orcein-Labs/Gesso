@@ -836,16 +836,21 @@ end
     end
 end
 
-# Row-wise concatenation of the KV cache with the new rows.
-@kernel cpu=false function _q4x_cat_rows_kernel!(dst, old, new, nold::Int, C::Int, T::Int, n::Int)
+# Append-only KV slab helpers: write new rows [p0+1 .. p0+T] without reallocating or copying [1..p0].
+@kernel cpu=false function _q4x_kv_write_rows_kernel!(dst, src, p0::Int, T::Int, n::Int)
     i = @index(Global, Linear)
     i <= n || return
-    R = nold + T
-    r = (i - 1) % R + 1
-    c = (i - 1) ÷ R + 1
-    ov = old[min(max(r, 1), nold), c]
-    nv = new[min(max(r - nold, 1), T), c]
-    dst[r, c] = r <= nold ? ov : nv
+    t = (i - 1) % T + 1
+    c = (i - 1) ÷ T + 1
+    dst[p0 + t, c] = src[t, c]
+end
+
+@kernel cpu=false function _q4x_kv_copy_rows_kernel!(dst, src, p0::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    r = (i - 1) % p0 + 1
+    c = (i - 1) ÷ p0 + 1
+    dst[r, c] = src[r, c]
 end
 
 @kernel cpu=false function _q4x_hc_split_silu_kernel!(lo, inj, src, n1::Int, HC::Int, T::Int, n_tot::Int)
@@ -1055,14 +1060,14 @@ function _q4x_dev_hc_combine(cfg::Gesso.Inference.Qwen4expConfig, res, out, inj,
     return _q4x_dev_hc_combine!(Lava.LavaArray{Float32}(undef, T, NE * HC), cfg, res, out, inj, fc)
 end
 
-# Returns (y (T, C), newhist (H, C)); hist is read, never written.
-function _q4x_dev_conv(hist, x, w, k::Int, dil::Int; y=nothing)
+# Returns (y (T, C), newh (H, C)); hist is read, never written.
+function _q4x_dev_conv(hist, x, w, k::Int, dil::Int; y=nothing, newh=nothing)
     H = size(hist, 1)
     H >= (k - 1) * dil || error("qwen4exp: conv history has $H rows, needs $((k - 1) * dil)")
     T, C = size(x)
     y === nothing && (y = Lava.LavaArray{Float32}(undef, T, C))
     _q4x_run!(_q4x_conv_kernel!, y, T * C, y, hist, x, w, H, T, C, k, dil)
-    newh = Lava.LavaArray{Float32}(undef, H, C)
+    newh === nothing && (newh = Lava.LavaArray{Float32}(undef, H, C))
     _q4x_run!(_q4x_hist_kernel!, newh, H * C, newh, hist, x, H, T, C)
     return y, newh
 end
@@ -1114,13 +1119,23 @@ function _q4x_dev_rope!(dm::LavaQwen4exp, x::Lava.LavaArray, nh::Int, p0::Int)
     return x
 end
 
-_q4x_cat(::Nothing, new) = copy(new)
-function _q4x_cat(old::Lava.LavaArray, new::Lava.LavaArray)
-    nold = size(old, 1)
+function _q4x_kv_append!(slab::Union{Nothing, Lava.LavaArray{Float32, 2}}, new::Lava.LavaArray{Float32, 2}, p0::Int)
     T, C = size(new)
-    dst = Lava.LavaArray{Float32}(undef, nold + T, C)
-    _q4x_run!(_q4x_cat_rows_kernel!, dst, (nold + T) * C, dst, old, new, nold, C, T)
-    return dst
+    need = p0 + T
+    if slab === nothing
+        cap = max(256, nextpow(2, need))
+        slab = Lava.LavaArray{Float32}(undef, cap, C)
+    elseif need > size(slab, 1)
+        cap = nextpow(2, need)
+        bigger = Lava.LavaArray{Float32}(undef, cap, C)
+        if p0 > 0
+            _q4x_run!(_q4x_kv_copy_rows_kernel!, bigger, p0 * C, bigger, slab, p0)
+        end
+        Lava.unsafe_free!(slab)
+        slab = bigger
+    end
+    _q4x_run!(_q4x_kv_write_rows_kernel!, slab, T * C, slab, new, p0, T)
+    return slab
 end
 
 # --- blocks -----------------------------------------------------------------
@@ -1146,9 +1161,9 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     old_hist = get(st.ple_conv, il, nothing)
     hist = old_hist === nothing ? (st.ple_conv[il] = Lava.LavaArray{Float32}(zeros(Float32, H, HC * NE))) : old_hist
     conv_raw = _q4x_buf(dm, :ple_conv, (T, HC * NE), own)
-    _, newh = _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil; y=conv_raw)
-    st.ple_conv[il] = newh
-    old_hist === nothing || Lava.unsafe_free!(old_hist)
+    newh_tmp = _q4x_buf(dm, :ple_hist_tmp, (H, HC * NE), own)
+    _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil; y=conv_raw, newh=newh_tmp)
+    copyto!(hist, 1, newh_tmp, 1, H * HC * NE)
     out = Lava.LavaArray{Float32}(undef, T, HC * NE)
     conv_tap = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, HC * NE) : conv_raw
     _q4x_run!(_q4x_ple_out_kernel!, out, length(out), out, conv_tap, res, gated, conv_raw, taps !== nothing)
@@ -1204,9 +1219,9 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     old_hist = get(st.conv, il, nothing)
     hist = old_hist === nothing ? (st.conv[il] = Lava.LavaArray{Float32}(zeros(Float32, k - 1, C))) : old_hist
     craw = _q4x_buf(dm, :gdn_craw, (T, C), own)
-    _, newh = _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw)
-    st.conv[il] = newh
-    old_hist === nothing || Lava.unsafe_free!(old_hist)
+    newh_tmp = _q4x_buf(dm, :gdn_hist_tmp, (k - 1, C), own)
+    _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw, newh=newh_tmp)
+    copyto!(hist, 1, newh_tmp, 1, (k - 1) * C)
     c = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, C) : craw
     qd = _q4x_buf(dm, :gdn_qd, (T, nk, dk), own)
     kd = _q4x_buf(dm, :gdn_kd, (T, nk, dk), own)
@@ -1264,10 +1279,8 @@ function _q4x_dev_attn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps
     _q4x_dev_rope!(dm, k, NKV, p0)
     old_k = get(st.k, il, nothing)
     old_v = get(st.v, il, nothing)
-    K = st.k[il] = _q4x_cat(old_k, k)
-    V = st.v[il] = _q4x_cat(old_v, v)
-    old_k === nothing || Lava.unsafe_free!(old_k)
-    old_v === nothing || Lava.unsafe_free!(old_v)
+    K = st.k[il] = _q4x_kv_append!(old_k, k, p0)
+    V = st.v[il] = _q4x_kv_append!(old_v, v, p0)
     o = _q4x_dev_attn_core!(_q4x_buf(dm, :attn_o, (T, NH * HD), own), q, K, V, p0, NH, NKV, HD)
     og = _q4x_buf(dm, :attn_og, (T, NH * HD), own)
     _q4x_run!(_q4x_attn_outgate_kernel!, og, length(og), og, o, gt)
@@ -1481,4 +1494,99 @@ function Gesso.Inference.qwen4exp_logits(dm::LavaQwen4exp, res::Lava.LavaArray; 
     _q4x_dtap!(taps, "result_norm", h)
     _q4x_dtap!(taps, "result_output", logits)
     return vec(Array(logits))
+end
+
+# --- Device-resident vkCmdCopyBuffer snapshot/rollback for Qwen4exp ---
+# Because st.k / st.v are append-only slabs untouched in 1:snap.pos across
+# speculative forwards, rollback copies ONLY GDN/PLE recurrent state on-device.
+
+mutable struct Q4XDeviceSnapshot
+    pos::Int
+    host_pos::Int
+    ple_tokens::Vector{Int}
+    conv::Dict{Int, Lava.LavaArray{Float32, 2}}
+    ssm::Dict{Int, Lava.LavaArray{Float32, 3}}
+    ple_conv::Dict{Int, Lava.LavaArray{Float32, 2}}
+end
+
+function Q4XDeviceSnapshot()
+    return Q4XDeviceSnapshot(
+        0, 0, Int[],
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 3}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+    )
+end
+
+function _q4x_dict_snap!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{Int, Any}) where N
+    for il in sort!(collect(keys(dst)))
+        if !haskey(src, il)
+            Lava.unsafe_free!(dst[il])
+            delete!(dst, il)
+        end
+    end
+    for il in sort!(collect(keys(src)))
+        xa = src[il]::Lava.LavaArray{Float32, N}
+        cur = get(dst, il, nothing)
+        if cur === nothing || size(cur) != size(xa)
+            cur !== nothing && Lava.unsafe_free!(cur)
+            cur = Lava.LavaArray{Float32, N}(undef, size(xa)...)
+            dst[il] = cur
+        end
+        copyto!(cur, 1, xa, 1, length(xa))
+    end
+    return nothing
+end
+
+function _q4x_dict_restore!(dst::Dict{Int, Any}, src::Dict{Int, Lava.LavaArray{Float32, N}}) where N
+    for il in sort!(collect(keys(dst)))
+        if !haskey(src, il)
+            d = dst[il]
+            d isa Lava.LavaArray && Lava.unsafe_free!(d)
+            delete!(dst, il)
+        end
+    end
+    for il in sort!(collect(keys(src)))
+        xa = src[il]
+        cur = get(dst, il, nothing)
+        if !(cur isa Lava.LavaArray{Float32, N}) || size(cur) != size(xa)
+            cur isa Lava.LavaArray && Lava.unsafe_free!(cur)
+            cur = Lava.LavaArray{Float32, N}(undef, size(xa)...)
+            dst[il] = cur
+        end
+        copyto!(cur, 1, xa, 1, length(xa))
+    end
+    return nothing
+end
+
+function qwen4exp_snapshot!(snap::Q4XDeviceSnapshot, st::LavaQwen4expState)
+    _q4x_dict_snap!(snap.conv, st.conv)
+    _q4x_dict_snap!(snap.ssm, st.ssm)
+    _q4x_dict_snap!(snap.ple_conv, st.ple_conv)
+    snap.pos = st.pos
+    snap.host_pos = st.host.pos
+    resize!(snap.ple_tokens, length(st.host.ple_tokens))
+    copyto!(snap.ple_tokens, st.host.ple_tokens)
+    return snap
+end
+
+function qwen4exp_restore!(st::LavaQwen4expState, snap::Q4XDeviceSnapshot)
+    _q4x_dict_restore!(st.conv, snap.conv)
+    _q4x_dict_restore!(st.ssm, snap.ssm)
+    _q4x_dict_restore!(st.ple_conv, snap.ple_conv)
+    st.pos = snap.pos
+    st.host.pos = snap.host_pos
+    resize!(st.host.ple_tokens, length(snap.ple_tokens))
+    copyto!(st.host.ple_tokens, snap.ple_tokens)
+    return st
+end
+
+function qwen4exp_free_snapshot!(snap::Q4XDeviceSnapshot)
+    for dct in (snap.conv, snap.ssm, snap.ple_conv)
+        for v in values(dct)
+            Lava.unsafe_free!(v)
+        end
+        empty!(dct)
+    end
+    return nothing
 end
