@@ -28,6 +28,10 @@
 const _LHOT_DECAY = 0.99f0
 const _LHOT_FILL = 2
 const _LHOT_MARGIN = 1.0f0
+const _LHOT_WIN_DECAY = 0.997f0
+const _LHOT_WIN_MARGIN = 3.0f0
+const _LHOT_EVICT_EVERY = 4
+const _LHOT_FREEZE_HIT = 0.90f0
 const _LHOT_RESERVE_MIB = 1024
 const _LHOT_FALLBACK_MIB = 2048
 
@@ -82,6 +86,11 @@ mutable struct _LavaHotLayer
     miss_w::Vector{Float32}
     xf::Vector{Float32}
     yrow::Vector{Float32}
+    win_count::Int
+    win_seen::Vector{Int}
+    last_seen_win::Vector{Int}
+    last_evict_win::Int
+    ema_hit::Float32
 end
 
 const _LHOT = IdDict{Any, _LavaHotLayer}()
@@ -255,6 +264,11 @@ function _lhot_state(gate, up, down)
         Float32[],
         Vector{Float32}(undef, h),
         Vector{Float32}(undef, h),
+        0,
+        zeros(Int, nexp),
+        zeros(Int, nexp),
+        -_LHOT_EVICT_EVERY,
+        0.0f0,
     )
 end
 
@@ -300,7 +314,8 @@ end
 # consecutive slots, staged on the host in chunks of at most _LHOT_STAGE_MIB.
 function _lhot_restore!(hot::_LavaHotLayer)
     nexp = length(hot.score)
-    v = Float32[_lhot_score(hot, e) for e in 1:nexp]
+    dec = hot.win_count > 0 ? _LHOT_WIN_DECAY : _LHOT_DECAY
+    v = Float32[_lhot_score(hot, e; decay=dec) for e in 1:nexp]
     es = Int[]
     for e in partialsortperm(v, 1:min(hot.nslots, nexp); rev=true)
         v[e] > 0.0f0 || break
@@ -366,6 +381,7 @@ function _lhot_suspend!()
         hot.expert_in = Int[]
         hot.free = Int[]
         hot.live = false
+        hot.ema_hit = 0.0f0
     end
     _LHOT_BUDGET[] = -1
     _LHOT_LEFT[] = 0
@@ -390,16 +406,16 @@ function _lhot_wants(xh, gate, up, down, nlayers::Int)
     return _lhot_layer!(gate, up, down, nlayers).nslots > 0
 end
 
-_lhot_score(hot::_LavaHotLayer, e::Int) = begin
+_lhot_score(hot::_LavaHotLayer, e::Int; decay::Float32=_LHOT_DECAY) = begin
     dt = hot.t - hot.seen[e]
-    dt == 0 ? hot.score[e] : hot.score[e] * _LHOT_DECAY ^ dt
+    dt == 0 ? hot.score[e] : hot.score[e] * decay ^ dt
 end
 
-function _lhot_observe!(hot::_LavaHotLayer, picks, n_used::Int)
+function _lhot_observe!(hot::_LavaHotLayer, picks, n_used::Int; decay::Float32=_LHOT_DECAY)
     hot.t += 1
     @inbounds for k in 1:n_used
         e = picks[k]
-        hot.score[e] = _lhot_score(hot, e) + 1.0f0
+        hot.score[e] = _lhot_score(hot, e; decay) + 1.0f0
         hot.seen[e] = hot.t
     end
     return
@@ -805,13 +821,10 @@ function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int)
 end
 
 # Batched DMA upload for all planned slot fills via a single staging allocation
-# and one queue flush per 16 MiB chunk.
+# and one queue flush per 16 MiB chunk (even for nfill == 1: packs gate+up+down
+# into 1 staging upload instead of 3 separate sync drains).
 function _lhot_fill_batch!(hot::_LavaHotLayer, slots::Vector{Int}, es::Vector{Int}, nfill::Int)
     nfill <= 0 && return nothing
-    if nfill == 1
-        _lhot_fill!(hot, slots[1], es[1])
-        return nothing
-    end
     pg_m = hot.pg.data.buf[]
     pu_m = hot.pu.data.buf[]
     pd_m = hot.pd.data.buf[]
@@ -824,30 +837,39 @@ function _lhot_fill_batch!(hot::_LavaHotLayer, slots::Vector{Int}, es::Vector{In
     end
     I = Gesso.Inference
     bq = (pg_m.ctx::Lava.VkContext).default_bq
-    (bq.active_batch !== nothing || !isempty(bq.in_flight)) && Lava.flush!(bq, bq.device)
     bg, bu, bd = hot.pg.bytes_per_expert, hot.pu.bytes_per_expert, hot.pd.bytes_per_expert
     bpe_tot = bg + bu + bd
     per = max(1, (16 << 20) ÷ max(1, bpe_tot))
     i = 1
     gbank, ubank, dbank = hot.gate, hot.up, hot.down
-    GC.@preserve gbank ubank dbank begin
+    stage = _LHOT_STAGE[]
+    GC.@preserve gbank ubank dbank stage begin
         while i <= nfill
             m = min(per, nfill - i + 1)
             total_bytes = m * bpe_tot
+            length(stage) < total_bytes && resize!(stage, total_bytes)
+            st_off = 0
+            for j in 0:(m-1)
+                e = es[i+j]
+                unsafe_copyto!(pointer(stage, st_off + 1), pointer(gbank.data, I._quant_expert_off0(gbank, e) + 1), bg)
+                st_off += bg
+                unsafe_copyto!(pointer(stage, st_off + 1), pointer(ubank.data, I._quant_expert_off0(ubank, e) + 1), bu)
+                st_off += bu
+                unsafe_copyto!(pointer(stage, st_off + 1), pointer(dbank.data, I._quant_expert_off0(dbank, e) + 1), bd)
+                st_off += bd
+            end
+            (bq.active_batch !== nothing || !isempty(bq.in_flight)) && Lava.flush!(bq, bq.device)
             staging_buf, _, mapped_ptr, _ = Lava.get_staging(bq, total_bytes)
+            unsafe_copyto!(Ptr{UInt8}(mapped_ptr), pointer(stage), total_bytes)
             st_off = 0
             for j in 0:(m-1)
                 slot = slots[i+j]
-                e = es[i+j]
-                unsafe_copyto!(Ptr{UInt8}(mapped_ptr + st_off), pointer(gbank.data, I._quant_expert_off0(gbank, e) + 1), bg)
                 Lava.cmd_copy_buffer!(bq, staging_buf, pg_m, bg;
                                       src_off=st_off, dst_off=pg_m.pool_offset + hot.pg.data.offset + (slot - 1) * bg)
                 st_off += bg
-                unsafe_copyto!(Ptr{UInt8}(mapped_ptr + st_off), pointer(ubank.data, I._quant_expert_off0(ubank, e) + 1), bu)
                 Lava.cmd_copy_buffer!(bq, staging_buf, pu_m, bu;
                                       src_off=st_off, dst_off=pu_m.pool_offset + hot.pu.data.offset + (slot - 1) * bu)
                 st_off += bu
-                unsafe_copyto!(Ptr{UInt8}(mapped_ptr + st_off), pointer(dbank.data, I._quant_expert_off0(dbank, e) + 1), bd)
                 Lava.cmd_copy_buffer!(bq, staging_buf, pd_m, bd;
                                       src_off=st_off, dst_off=pd_m.pool_offset + hot.pd.data.offset + (slot - 1) * bd)
                 st_off += bd
@@ -859,17 +881,22 @@ function _lhot_fill_batch!(hot::_LavaHotLayer, slots::Vector{Int}, es::Vector{In
     return nothing
 end
 
-# Burst-fill empty slots from the window's missed picks; once full, keep standard
-# at-most-_LHOT_FILL eviction with margin so resident experts do not thrash.
+# Burst-fill empty slots from the window's missed picks; once full, gate evictions
+# with seen_windows >= 2, rolling hit-rate freeze (>= 0.90), 4-window throttle,
+# and wider margin (_LHOT_WIN_MARGIN = 3.0) so speculative/cold picks do not thrash.
 function _lhot_plan_window!(hot::_LavaHotLayer, ws::_LhotWinScratch, T::Int, n_used::Int)
     picks = hot.experts
     slot_uid = ws.slot_uid
     evicted = false
-    npass = isempty(hot.free) ? _LHOT_FILL : min(length(hot.free) + _LHOT_FILL, T * n_used)
+    can_evict = (hot.ema_hit < _LHOT_FREEZE_HIT) && ((hot.win_count - hot.last_evict_win) >= _LHOT_EVICT_EVERY)
+    npass = isempty(hot.free) ? (can_evict ? _LHOT_FILL : 0) : min(length(hot.free) + _LHOT_FILL, T * n_used)
+    npass == 0 && return nothing
     length(ws.fill_slots) < npass && resize!(ws.fill_slots, npass)
     length(ws.fill_experts) < npass && resize!(ws.fill_experts, npass)
     nfill = 0
     for _ in 1:npass
+        has_free = !isempty(hot.free)
+        (has_free || (!evicted && can_evict)) || break
         best = 0
         bs = -1.0f0
         @inbounds for t in 1:T
@@ -877,7 +904,8 @@ function _lhot_plan_window!(hot::_LavaHotLayer, ws::_LhotWinScratch, T::Int, n_u
             for k in 1:n_used
                 e = picks[k, t]
                 e > 0 && hot.slot_of[e] == 0 || continue
-                v = _lhot_score(hot, e)
+                (!has_free && hot.win_seen[e] < 2) && continue
+                v = _lhot_score(hot, e; decay=_LHOT_WIN_DECAY)
                 if v > bs
                     best = e
                     bs = v
@@ -885,25 +913,26 @@ function _lhot_plan_window!(hot::_LavaHotLayer, ws::_LhotWinScratch, T::Int, n_u
             end
         end
         best == 0 && break
-        if !isempty(hot.free)
+        if has_free
             slot = pop!(hot.free)
-        elseif !evicted
+        elseif !evicted && can_evict
             slot = 0
             vs = typemax(Float32)
             @inbounds for s in 1:hot.nslots
                 e = hot.expert_in[s]
                 (e > 0 && slot_uid[s] == 0) || continue
-                v = _lhot_score(hot, e)
+                v = _lhot_score(hot, e; decay=_LHOT_WIN_DECAY)
                 if v < vs
                     slot = s
                     vs = v
                 end
             end
-            (slot == 0 || vs + _LHOT_MARGIN >= bs) && break
+            (slot == 0 || vs + _LHOT_WIN_MARGIN >= bs) && break
             hot.slot_of[hot.expert_in[slot]] = 0
             hot.expert_in[slot] = 0
             evicted = true
             hot.evictions += 1
+            hot.last_evict_win = hot.win_count
         else
             break
         end
@@ -914,7 +943,7 @@ function _lhot_plan_window!(hot::_LavaHotLayer, ws::_LhotWinScratch, T::Int, n_u
         hot.slot_of[best] = slot
         hot.fills += 1
     end
-    _lhot_fill_batch!(hot, ws.fill_slots, ws.fill_experts, nfill)
+    nfill > 0 && _lhot_fill_batch!(hot, ws.fill_slots, ws.fill_experts, nfill)
     return nothing
 end
 
@@ -1839,11 +1868,17 @@ function _lhot_moe_window!(
     nu = 0
     nh_picks = 0
     nm_picks = 0
+    hot.win_count += 1
+    w = hot.win_count
     @inbounds for t in 1:T
         ws.live[t] || continue
-        _lhot_observe!(hot, view(experts, :, t), n_used)
+        _lhot_observe!(hot, view(experts, :, t), n_used; decay=_LHOT_WIN_DECAY)
         for k in 1:n_used
             e = experts[k, t]
+            if e > 0 && hot.last_seen_win[e] != w
+                hot.last_seen_win[e] = w
+                hot.win_seen[e] += 1
+            end
             s = hot.slot_of[e]
             if s > 0
                 nh_picks += 1
@@ -1868,13 +1903,12 @@ function _lhot_moe_window!(
     end
     hot.hits += nh_picks
     hot.picks += T * n_used
+    win_hr = Float32(nh_picks) / Float32(max(1, nh_picks + nm_picks))
+    hot.ema_hit = w == 1 ? win_hr : (0.85f0 * hot.ema_hit + 0.15f0 * win_hr)
 
     # Download xh ONLY when misses exist and xh was skipped via pre_route, BEFORE
     # overlap() + hot-expert kernels enqueue onto the GPU queue so CPU/GPU overlap cleanly.
     xh_m = (nm_picks > 0 && xh === nothing) ? Array(x) : xh
-
-    # Fill/evict slots AFTER classification so newly filled experts stay on CPU for this call
-    _lhot_plan_window!(hot, ws, T, n_used)
 
     # Upload window hit plan to BAR-mapped buffer while queue is idle
     plan_dev = nothing
@@ -1994,6 +2028,9 @@ function _lhot_moe_window!(
     else
         _lava_host_hold!()
     end
+    # Plan & DMA-fill missed slots AFTER GPU submit + CPU miss execution so host
+    # expert byte gathering never stalls GPU hit/shexp overlap.
+    nm_picks > 0 && _lhot_plan_window!(hot, ws, T, n_used)
     return nu > 0, nm_picks > 0
 end
 
