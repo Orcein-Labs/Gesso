@@ -197,6 +197,7 @@ include("lava_hybrid.jl")
 # qwen4exp (Flash-Next) device forward: GDN, dense gated attention, PLE and
 # hyper-connections on Lava, with host experts.
 include("lava_qwen4exp.jl")
+include("lava_dflash2_qwen4.jl")
 
 # LFM2 / LFM2.5: the gated short convolution and the biased host MoE route.
 include("lava_lfm2.jl")

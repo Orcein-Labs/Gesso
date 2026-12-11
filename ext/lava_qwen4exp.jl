@@ -1424,7 +1424,8 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         tokens::AbstractVector{<:Integer}; n_layers::Int=dm.cpu.cfg.n_layer,
         taps=nothing, fault::Symbol=:none,
         tap_layers::Union{Nothing, AbstractVector{Int}}=nothing,
-        tap_out::Union{Nothing, Ref{Matrix{Float32}}}=nothing)
+        tap_out::Union{Nothing, Ref{Matrix{Float32}}}=nothing,
+        tap_dev_out::Union{Nothing, Ref{Any}}=nothing)
     cfg = dm.cpu.cfg
     toks = Vector{Int}(tokens)
     T = length(toks)
@@ -1443,7 +1444,8 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
     fc_hc = fc == 3 || fc == 4 ? fc : 0
     own = taps === nothing
     tap_dev = (tap_layers !== nothing && !isempty(tap_layers)) ?
-        Lava.LavaArray{Float32}(undef, T, length(tap_layers) * cfg.n_embd) : nothing
+        (tap_dev_out !== nothing ? _q4x_buf(dm, :q4x_tap_dev, (T, length(tap_layers) * cfg.n_embd), own) :
+                                   Lava.LavaArray{Float32}(undef, T, length(tap_layers) * cfg.n_embd)) : nothing
     for il in 0:(n_layers-1)
         if tap_dev !== nothing && tap_layers !== nothing
             k = findfirst(==(il), tap_layers)
@@ -1473,7 +1475,11 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
     own && pemb !== nothing && Lava.unsafe_free!(pemb)
     if tap_dev !== nothing
         tap_out !== nothing && (tap_out[] = Array(tap_dev))
-        Lava.unsafe_free!(tap_dev)
+        if tap_dev_out !== nothing
+            tap_dev_out[] = tap_dev
+        else
+            Lava.unsafe_free!(tap_dev)
+        end
     end
     st.pos += T
     return res

@@ -1030,26 +1030,21 @@ so context rows must cover those. The block is `[ids[end], mask, ...]`, sized
 caches are left as they were. Returns an empty vector if fewer than `n_min`
 ids pass the `p_min` gate.
 """
-function dflash_draft_logits!(
+function _dflash_walk_topk!(
     m::DFlashDraft,
     ids::AbstractVector{Int},
-    t_norm::AbstractMatrix,
-    lg::AbstractMatrix;
+    t_draft::AbstractMatrix,
+    n_draft::Int,
+    K::Int;
     p_min::Real=0.0,
     n_min::Int=0,
 )
     L = length(ids)
-    n_draft = size(lg, 1)
-    n_draft <= 0 && return Int[]
     sc = m.scratch
-    vocab_ids = m.shortlist === nothing ? nothing : m.shortlist.ids
-    K = min(m.top_k, size(lg, 2))
-    K <= 0 && return Int[]
     dim = m.fc.shape[1]
     rank = m.rank
 
     for i in 1:n_draft
-        _topk_logits_row!(sc.cands[i], sc.unary[i], view(lg, i, :), vocab_ids, K)
         base = (i - 1) * K
         @inbounds for j in 1:K
             sc.cflat[base + j] = sc.cands[i][j]
@@ -1057,7 +1052,7 @@ function dflash_draft_logits!(
     end
 
     G = view(sc.gate_mat, 1:n_draft, 1:rank)
-    _dflash_proj!(m, G, view(t_norm, 2:(n_draft + 1), 1:dim), m.sel_hidden)
+    _dflash_proj!(m, G, view(t_draft, 1:n_draft, 1:dim), m.sel_hidden)
     ntot = n_draft * K
     cflat_view = view(sc.cflat, 1:ntot)
     succ_flat = view(sc.succ_flat, 1:ntot, 1:rank)
@@ -1111,6 +1106,55 @@ function dflash_draft_logits!(
     end
     n_out < n_min && return Int[]
     return sc.out_ids[1:n_out]
+end
+
+function dflash_draft_logits!(
+    m::DFlashDraft,
+    ids::AbstractVector{Int},
+    t_norm::AbstractMatrix,
+    lg::AbstractMatrix;
+    p_min::Real=0.0,
+    n_min::Int=0,
+)
+    n_draft = size(lg, 1)
+    n_draft <= 0 && return Int[]
+    sc = m.scratch
+    vocab_ids = m.shortlist === nothing ? nothing : m.shortlist.ids
+    K = min(m.top_k, size(lg, 2))
+    K <= 0 && return Int[]
+    dim = m.fc.shape[1]
+
+    for i in 1:n_draft
+        _topk_logits_row!(sc.cands[i], sc.unary[i], view(lg, i, :), vocab_ids, K)
+    end
+    return _dflash_walk_topk!(m, ids, view(t_norm, 2:(n_draft + 1), 1:dim), n_draft, K; p_min, n_min)
+end
+
+function dflash_draft_topk!(
+    m::DFlashDraft,
+    ids::AbstractVector{Int},
+    t_draft::AbstractMatrix,
+    topk_ids::AbstractMatrix{<:Integer},
+    topk_vals::AbstractMatrix{Float32};
+    p_min::Real=0.0,
+    n_min::Int=0,
+)
+    n_draft = size(t_draft, 1)
+    n_draft <= 0 && return Int[]
+    K = min(m.top_k, size(topk_ids, 1))
+    K <= 0 && return Int[]
+    size(topk_ids, 2) >= n_draft && size(topk_vals, 1) >= K && size(topk_vals, 2) >= n_draft ||
+        error("dflash_draft_topk!: topk buffers too small for ($K, $n_draft)")
+    sc = m.scratch
+    @inbounds for i in 1:n_draft
+        ci = sc.cands[i]
+        ui = sc.unary[i]
+        for j in 1:K
+            ci[j] = Int(topk_ids[j, i])
+            ui[j] = topk_vals[j, i]
+        end
+    end
+    return _dflash_walk_topk!(m, ids, t_draft, n_draft, K; p_min, n_min)
 end
 
 function dflash_draft!(
