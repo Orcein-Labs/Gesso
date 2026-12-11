@@ -598,4 +598,90 @@ else
         @test maximum(abs, y_hot_8_warm .- y_cpu_8) < 1.0e-4
         _lq4_ext.release_lava_hot_experts!()
     end
+
+    @testset "fused Q8_0 hc_mix (T = 1, 2, 4, 8, 12) + dense u32 IQ3_S/IQ2_S/IQ3_XXS GEMV parity" begin
+        rng = MersenneTwister(20261213)
+        NE, HC = 2048, 4
+        function mk_q8_hc(ne0, nrows)
+            nb = ne0 >> 5
+            raw = rand(rng, UInt8, nrows * nb * 34)
+            for blk in 0:(nrows*nb-1)
+                off = blk * 34
+                bits = reinterpret(UInt16, Float16(0.01f0))
+                raw[off+1] = UInt8(bits & 0xff); raw[off+2] = UInt8(bits >> 8)
+            end
+            qm = _lq4_inf.QuantMatrix(raw, 0, _lq4_inf.GGML_TYPE_Q8_0, ne0, nrows, nb * 34, Int64(32))
+            return _lq4_ext._lq_upload(qm)
+        end
+        dn_w = mk_q8_hc(NE * HC, 260)
+        up_w = mk_q8_hc(256, NE * HC)
+        nw = _lq4_dev(randn(rng, Float32, NE * HC) .* 0.1f0 .+ 1.0f0)
+        be = _lq4_ext.KA.get_backend(nw)
+        for Th in (1, 2, 4, 8, 12)
+            x = _lq4_dev(randn(rng, Float32, Th, NE * HC) .* 0.2f0)
+            xn = Lava.LavaArray{Float32}(undef, Th, NE * HC)
+            di = Lava.LavaArray{Float32}(undef, Th, 260)
+            lo_ref = Lava.LavaArray{Float32}(undef, Th, 256)
+            inj_ref = Lava.LavaArray{Float32}(undef, Th, HC)
+            gate = Lava.LavaArray{Float32}(undef, Th, NE * HC)
+            mix_ref = Lava.LavaArray{Float32}(undef, Th, NE)
+            _lq4_ext._q4x_dev_group_rms!(xn, x, NE, nw, 1.0f-6)
+            xt1 = Th >= 2 ? _lq4_ext._lq_get_xt(xn) : xn
+            _lq4_ext._q4x_gemm!(di, xn, dn_w; xt=xt1)
+            _lq4_ext._q4x_run!(_lq4_ext._q4x_hc_split_silu_kernel!, di, Th * 260, lo_ref, inj_ref, di, 256, HC, Th)
+            xt2 = Th >= 2 ? _lq4_ext._lq_get_xt(lo_ref) : lo_ref
+            _lq4_ext._q4x_gemm!(gate, lo_ref, up_w; xt=xt2)
+            _lq4_ext._q4x_run!(_lq4_ext._q4x_hc_mix_kernel!, mix_ref, Th * NE, mix_ref, xn, gate, Th, NE, HC)
+
+            lo_new = Lava.LavaArray{Float32}(undef, Th, 256)
+            inj_new = Lava.LavaArray{Float32}(undef, Th, HC)
+            mix_new = Lava.LavaArray{Float32}(undef, Th, NE)
+            _lq4_ext._q4x_dev_group_rms!(xn, x, NE, nw, 1.0f-6)
+            if Th == 1
+                rpw = _lq4_ext._LQ8_LANES ÷ 32
+                _lq4_ext._q4x_hc_dn_inj_split_q8_t1_kernel!(be)(lo_new, inj_new, dn_w.qs, dn_w.d, xn, 256, HC, NE * HC, 260;
+                    ndrange=_lq4_ext._LQ8_LANES * cld(260, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,))
+                _lq4_ext._q4x_hc_up_mix_q8_t1_kernel!(be)(mix_new, up_w.qs, up_w.d, lo_new, xn, NE, HC;
+                    ndrange=_lq4_ext._LQ8_LANES * cld(NE, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,))
+            else
+                t0 = 1
+                while t0 <= Th
+                    rem = Th - t0 + 1
+                    tb = rem <= 4 ? Val(4) : Val(8)
+                    step = rem <= 4 ? 4 : 8
+                    _lq4_ext._q4x_hc_dn_inj_split_q8_shmem_kernel!(be)(lo_new, inj_new, dn_w.qs, dn_w.d, xn, 256, HC, NE * HC, 260, Th, t0, tb;
+                        ndrange=256 * cld(260, 8), workgroupsize=(256,))
+                    _lq4_ext._q4x_hc_up_mix_q8_shmem_kernel!(be)(mix_new, up_w.qs, up_w.d, lo_new, xn, NE, HC, Th, t0, tb;
+                        ndrange=256 * cld(NE, 8), workgroupsize=(256,))
+                    t0 += step
+                end
+            end
+            Lava.KernelAbstractions.synchronize(_lq4_ext.KALava())
+            @test maximum(abs, Array(lo_new) .- Array(lo_ref)) < 1.0e-4
+            @test maximum(abs, Array(inj_new) .- Array(inj_ref)) < 1.0e-4
+            @test maximum(abs, Array(mix_new) .- Array(mix_ref)) < 1.0e-4
+        end
+
+        for (ty, bsz) in ((_lq4_inf.GGML_TYPE_IQ3_S, 110), (_lq4_inf.GGML_TYPE_IQ2_S, 82), (_lq4_inf.GGML_TYPE_IQ3_XXS, 98))
+            ne0, nrows = 512, 64
+            rb = (ne0 >> 8) * bsz
+            raw = rand(rng, UInt8, nrows * rb)
+            for blk in 0:(nrows*(ne0>>8)-1)
+                bits = reinterpret(UInt16, Float16(0.01f0))
+                raw[blk*bsz+1] = UInt8(bits & 0xff); raw[blk*bsz+2] = UInt8(bits >> 8)
+            end
+            qm = _lq4_inf.QuantMatrix(raw, 0, ty, ne0, nrows, rb, Int64(256))
+            W64 = Float64.(_lq4_inf._quant_host_f32(qm))
+            dq = _lq4_ext._lq_upload(qm)
+            @test dq.data_u32 !== nothing
+            for Td in (1, 4, 8)
+                X = randn(rng, Float32, Td, ne0) .* 0.1f0
+                Y = Lava.LavaArray{Float32}(zeros(Float32, Td, nrows))
+                _lq4_ext._lq_matmul_fast!(Y, _lq4_dev(X), dq)
+                Lava.KernelAbstractions.synchronize(_lq4_ext.KALava())
+                ref = Float64.(X) * transpose(W64)
+                @test maximum(abs, Float64.(Array(Y)) .- ref) <= 1.0e-3 * max(1.0, maximum(abs, ref))
+            end
+        end
+    end
 end

@@ -652,6 +652,286 @@ end
     mixed[t, c] = acc / Float32(HC)
 end
 
+# Fused Q8_0 hc_down_inject + silu(/HC) + inj split for T=1 (zero shmem, zero xt transpose).
+@kernel cpu=false function _q4x_hc_dn_inj_split_q8_t1_kernel!(
+    lo, inj, QS, D, xn, n_lo::Int, HC::Int, ne0::Int, nrows::Int
+)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    r = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    r <= nrows || return
+    nw = ne0 >> 2
+    qoff = (r - 1) * nw
+    doff = (r - 1) * (ne0 >> 5)
+    acc = 0.0f0
+    w = lane
+    @inbounds while w < nw
+        q0 = QS[qoff + w + 1]
+        d0 = D[doff + (w >> 3) + 1]
+        e = 4 * w + 1
+        acc += d0 * (
+            _lq8_i8(q0, 0) * xn[e] +
+            _lq8_i8(q0, 1) * xn[e + 1] +
+            _lq8_i8(q0, 2) * xn[e + 2] +
+            _lq8_i8(q0, 3) * xn[e + 3]
+        )
+        w += sgs
+    end
+    red = Lava.subgroup_add(acc)
+    if lane == 0
+        @inbounds if r <= n_lo
+            v = red / Float32(HC)
+            lo[1, r] = v / (1.0f0 + exp(-v))
+        else
+            inj[1, r - n_lo] = red
+        end
+    end
+end
+
+# Fused Q8_0 hc_down_inject + silu(/HC) + inj split reading column-major xn (T, ne0) via shmem.
+@kernel cpu=false function _q4x_hc_dn_inj_split_q8_shmem_kernel!(
+    lo, inj, QS, D, xn, n_lo::Int, HC::Int, ne0::Int, nrows::Int, T::Int, t0::Int, ::Val{TB}
+) where {TB}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    wid = (tl - 1) >> 5
+    lane = (tl - 1) & 31
+    r = (g - 1) * 8 + wid + 1
+    valid = r <= nrows
+    xs = @localmem Float32 (TB * 256,)
+    accs = _lq_tzero(Val(TB))
+    nsb = ne0 >> 8
+    nw = ne0 >> 2
+    qoff = (r - 1) * nw
+    doff = (r - 1) * (ne0 >> 5)
+    tt = (tl - 1) & (TB - 1)
+    cc0 = (tl - 1) >> (TB == 4 ? 2 : 3)
+    cstep = 256 ÷ TB
+    niter = TB
+    t_glob = t0 + tt
+    sb = 0
+    @inbounds while sb < nsb
+        cbase = sb * 256
+        m = 0
+        while m < niter
+            col = cc0 + cstep * m
+            xs[tt * 256 + col + 1] = t_glob <= T ? xn[t_glob, cbase + col + 1] : 0.0f0
+            m += 1
+        end
+        @synchronize()
+        if valid
+            w0 = (sb << 6) + lane
+            w1 = w0 + 32
+            q0 = QS[qoff + w0 + 1]
+            d0 = D[doff + (w0 >> 3) + 1]
+            accs = _lq_tq8_fma_xt(accs, d0 * _lq8_i8(q0, 0), d0 * _lq8_i8(q0, 1), d0 * _lq8_i8(q0, 2), d0 * _lq8_i8(q0, 3), xs, 4 * lane, 256)
+            q1 = QS[qoff + w1 + 1]
+            d1 = D[doff + (w1 >> 3) + 1]
+            accs = _lq_tq8_fma_xt(accs, d1 * _lq8_i8(q1, 0), d1 * _lq8_i8(q1, 1), d1 * _lq8_i8(q1, 2), d1 * _lq8_i8(q1, 3), xs, 4 * (lane + 32), 256)
+        end
+        @synchronize()
+        sb += 1
+    end
+    inv_hc = 1.0f0 / Float32(HC)
+    if TB == 4
+        r1 = Lava.subgroup_add(accs[1]); r2 = Lava.subgroup_add(accs[2])
+        r3 = Lava.subgroup_add(accs[3]); r4 = Lava.subgroup_add(accs[4])
+        if valid && lane == 0
+            @inbounds if r <= n_lo
+                v1 = r1 * inv_hc; v2 = r2 * inv_hc; v3 = r3 * inv_hc; v4 = r4 * inv_hc
+                t0 <= T     && (lo[t0,     r] = v1 / (1.0f0 + exp(-v1)))
+                t0 + 1 <= T && (lo[t0 + 1, r] = v2 / (1.0f0 + exp(-v2)))
+                t0 + 2 <= T && (lo[t0 + 2, r] = v3 / (1.0f0 + exp(-v3)))
+                t0 + 3 <= T && (lo[t0 + 3, r] = v4 / (1.0f0 + exp(-v4)))
+            else
+                ir = r - n_lo
+                t0 <= T     && (inj[t0,     ir] = r1)
+                t0 + 1 <= T && (inj[t0 + 1, ir] = r2)
+                t0 + 2 <= T && (inj[t0 + 2, ir] = r3)
+                t0 + 3 <= T && (inj[t0 + 3, ir] = r4)
+            end
+        end
+    else
+        r1 = Lava.subgroup_add(accs[1]); r2 = Lava.subgroup_add(accs[2])
+        r3 = Lava.subgroup_add(accs[3]); r4 = Lava.subgroup_add(accs[4])
+        r5 = Lava.subgroup_add(accs[5]); r6 = Lava.subgroup_add(accs[6])
+        r7 = Lava.subgroup_add(accs[7]); r8 = Lava.subgroup_add(accs[8])
+        if valid && lane == 0
+            @inbounds if r <= n_lo
+                v1 = r1 * inv_hc; v2 = r2 * inv_hc; v3 = r3 * inv_hc; v4 = r4 * inv_hc
+                v5 = r5 * inv_hc; v6 = r6 * inv_hc; v7 = r7 * inv_hc; v8 = r8 * inv_hc
+                t0 <= T     && (lo[t0,     r] = v1 / (1.0f0 + exp(-v1)))
+                t0 + 1 <= T && (lo[t0 + 1, r] = v2 / (1.0f0 + exp(-v2)))
+                t0 + 2 <= T && (lo[t0 + 2, r] = v3 / (1.0f0 + exp(-v3)))
+                t0 + 3 <= T && (lo[t0 + 3, r] = v4 / (1.0f0 + exp(-v4)))
+                t0 + 4 <= T && (lo[t0 + 4, r] = v5 / (1.0f0 + exp(-v5)))
+                t0 + 5 <= T && (lo[t0 + 5, r] = v6 / (1.0f0 + exp(-v6)))
+                t0 + 6 <= T && (lo[t0 + 6, r] = v7 / (1.0f0 + exp(-v7)))
+                t0 + 7 <= T && (lo[t0 + 7, r] = v8 / (1.0f0 + exp(-v8)))
+            else
+                ir = r - n_lo
+                t0 <= T     && (inj[t0,     ir] = r1)
+                t0 + 1 <= T && (inj[t0 + 1, ir] = r2)
+                t0 + 2 <= T && (inj[t0 + 2, ir] = r3)
+                t0 + 3 <= T && (inj[t0 + 3, ir] = r4)
+                t0 + 4 <= T && (inj[t0 + 4, ir] = r5)
+                t0 + 5 <= T && (inj[t0 + 5, ir] = r6)
+                t0 + 6 <= T && (inj[t0 + 6, ir] = r7)
+                t0 + 7 <= T && (inj[t0 + 7, ir] = r8)
+            end
+        end
+    end
+end
+
+# Fused Q8_0 hc_up + hc_mix for T=1 (zero shmem, zero gate buffer, zero xt transpose).
+@kernel cpu=false function _q4x_hc_up_mix_q8_t1_kernel!(
+    mixed, QS, D, lo, xn, NE::Int, HC::Int
+)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    c = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    c <= NE || return
+    k0 = 8 * lane + 1
+    @inbounds begin
+        l0 = lo[1, k0];     l1 = lo[1, k0 + 1]; l2 = lo[1, k0 + 2]; l3 = lo[1, k0 + 3]
+        l4 = lo[1, k0 + 4]; l5 = lo[1, k0 + 5]; l6 = lo[1, k0 + 6]; l7 = lo[1, k0 + 7]
+    end
+    mix = 0.0f0
+    for s in 0:(HC - 1)
+        r = c + NE * s
+        qoff = (r - 1) * 64
+        doff = (r - 1) * 8
+        @inbounds begin
+            q0 = QS[qoff + 2 * lane + 1]
+            q1 = QS[qoff + 2 * lane + 2]
+            d0 = D[doff + (lane >> 2) + 1]
+        end
+        acc = d0 * (
+            _lq8_i8(q0, 0) * l0 + _lq8_i8(q0, 1) * l1 + _lq8_i8(q0, 2) * l2 + _lq8_i8(q0, 3) * l3 +
+            _lq8_i8(q1, 0) * l4 + _lq8_i8(q1, 1) * l5 + _lq8_i8(q1, 2) * l6 + _lq8_i8(q1, 3) * l7
+        )
+        gv = Lava.subgroup_add(acc)
+        if lane == 0
+            @inbounds mix += xn[1, r] * (1.0f0 / (1.0f0 + exp(-gv)))
+        end
+    end
+    lane == 0 && (@inbounds mixed[1, c] = mix / Float32(HC))
+end
+
+# Fused Q8_0 hc_up + hc_mix for T >= 2 loading lo (TB x 256) into shmem once per token tile.
+@kernel cpu=false function _q4x_hc_up_mix_q8_shmem_kernel!(
+    mixed, QS, D, lo, xn, NE::Int, HC::Int, T::Int, t0::Int, ::Val{TB}
+) where {TB}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    wid = (tl - 1) >> 5
+    lane = (tl - 1) & 31
+    c = (g - 1) * 8 + wid + 1
+    valid = c <= NE
+    ls = @localmem Float32 (TB * 256,)
+    tt = (tl - 1) & (TB - 1)
+    cc0 = (tl - 1) >> (TB == 4 ? 2 : 3)
+    cstep = 256 ÷ TB
+    niter = TB
+    t_glob = t0 + tt
+    @inbounds begin
+        m = 0
+        while m < niter
+            col = cc0 + cstep * m
+            ls[tt * 256 + col + 1] = t_glob <= T ? lo[t_glob, col + 1] : 0.0f0
+            m += 1
+        end
+    end
+    @synchronize()
+    if valid
+        inv_hc = 1.0f0 / Float32(HC)
+        if TB == 4
+            m1 = 0.0f0; m2 = 0.0f0; m3 = 0.0f0; m4 = 0.0f0
+            for s in 0:(HC - 1)
+                r = c + NE * s
+                qoff = (r - 1) * 64
+                doff = (r - 1) * 8
+                @inbounds begin
+                    q0 = QS[qoff + 2 * lane + 1]
+                    q1 = QS[qoff + 2 * lane + 2]
+                    d0 = D[doff + (lane >> 2) + 1]
+                end
+                accs = _lq_tzero(Val(4))
+                accs = _lq_tq8_fma_xt(accs, d0 * _lq8_i8(q0, 0), d0 * _lq8_i8(q0, 1), d0 * _lq8_i8(q0, 2), d0 * _lq8_i8(q0, 3), ls, 8 * lane, 256)
+                accs = _lq_tq8_fma_xt(accs, d0 * _lq8_i8(q1, 0), d0 * _lq8_i8(q1, 1), d0 * _lq8_i8(q1, 2), d0 * _lq8_i8(q1, 3), ls, 8 * lane + 4, 256)
+                r1 = Lava.subgroup_add(accs[1]); r2 = Lava.subgroup_add(accs[2])
+                r3 = Lava.subgroup_add(accs[3]); r4 = Lava.subgroup_add(accs[4])
+                if lane == 0
+                    @inbounds begin
+                        t0 <= T     && (m1 += xn[t0,     r] * (1.0f0 / (1.0f0 + exp(-r1))))
+                        t0 + 1 <= T && (m2 += xn[t0 + 1, r] * (1.0f0 / (1.0f0 + exp(-r2))))
+                        t0 + 2 <= T && (m3 += xn[t0 + 2, r] * (1.0f0 / (1.0f0 + exp(-r3))))
+                        t0 + 3 <= T && (m4 += xn[t0 + 3, r] * (1.0f0 / (1.0f0 + exp(-r4))))
+                    end
+                end
+            end
+            if lane == 0
+                @inbounds begin
+                    t0 <= T     && (mixed[t0,     c] = m1 * inv_hc)
+                    t0 + 1 <= T && (mixed[t0 + 1, c] = m2 * inv_hc)
+                    t0 + 2 <= T && (mixed[t0 + 2, c] = m3 * inv_hc)
+                    t0 + 3 <= T && (mixed[t0 + 3, c] = m4 * inv_hc)
+                end
+            end
+        else
+            m1 = 0.0f0; m2 = 0.0f0; m3 = 0.0f0; m4 = 0.0f0
+            m5 = 0.0f0; m6 = 0.0f0; m7 = 0.0f0; m8 = 0.0f0
+            for s in 0:(HC - 1)
+                r = c + NE * s
+                qoff = (r - 1) * 64
+                doff = (r - 1) * 8
+                @inbounds begin
+                    q0 = QS[qoff + 2 * lane + 1]
+                    q1 = QS[qoff + 2 * lane + 2]
+                    d0 = D[doff + (lane >> 2) + 1]
+                end
+                accs = _lq_tzero(Val(8))
+                accs = _lq_tq8_fma_xt(accs, d0 * _lq8_i8(q0, 0), d0 * _lq8_i8(q0, 1), d0 * _lq8_i8(q0, 2), d0 * _lq8_i8(q0, 3), ls, 8 * lane, 256)
+                accs = _lq_tq8_fma_xt(accs, d0 * _lq8_i8(q1, 0), d0 * _lq8_i8(q1, 1), d0 * _lq8_i8(q1, 2), d0 * _lq8_i8(q1, 3), ls, 8 * lane + 4, 256)
+                r1 = Lava.subgroup_add(accs[1]); r2 = Lava.subgroup_add(accs[2])
+                r3 = Lava.subgroup_add(accs[3]); r4 = Lava.subgroup_add(accs[4])
+                r5 = Lava.subgroup_add(accs[5]); r6 = Lava.subgroup_add(accs[6])
+                r7 = Lava.subgroup_add(accs[7]); r8 = Lava.subgroup_add(accs[8])
+                if lane == 0
+                    @inbounds begin
+                        t0 <= T     && (m1 += xn[t0,     r] * (1.0f0 / (1.0f0 + exp(-r1))))
+                        t0 + 1 <= T && (m2 += xn[t0 + 1, r] * (1.0f0 / (1.0f0 + exp(-r2))))
+                        t0 + 2 <= T && (m3 += xn[t0 + 2, r] * (1.0f0 / (1.0f0 + exp(-r3))))
+                        t0 + 3 <= T && (m4 += xn[t0 + 3, r] * (1.0f0 / (1.0f0 + exp(-r4))))
+                        t0 + 4 <= T && (m5 += xn[t0 + 4, r] * (1.0f0 / (1.0f0 + exp(-r5))))
+                        t0 + 5 <= T && (m6 += xn[t0 + 5, r] * (1.0f0 / (1.0f0 + exp(-r6))))
+                        t0 + 6 <= T && (m7 += xn[t0 + 6, r] * (1.0f0 / (1.0f0 + exp(-r7))))
+                        t0 + 7 <= T && (m8 += xn[t0 + 7, r] * (1.0f0 / (1.0f0 + exp(-r8))))
+                    end
+                end
+            end
+            if lane == 0
+                @inbounds begin
+                    t0 <= T     && (mixed[t0,     c] = m1 * inv_hc)
+                    t0 + 1 <= T && (mixed[t0 + 1, c] = m2 * inv_hc)
+                    t0 + 2 <= T && (mixed[t0 + 2, c] = m3 * inv_hc)
+                    t0 + 3 <= T && (mixed[t0 + 3, c] = m4 * inv_hc)
+                    t0 + 4 <= T && (mixed[t0 + 4, c] = m5 * inv_hc)
+                    t0 + 5 <= T && (mixed[t0 + 5, c] = m6 * inv_hc)
+                    t0 + 6 <= T && (mixed[t0 + 6, c] = m7 * inv_hc)
+                    t0 + 7 <= T && (mixed[t0 + 7, c] = m8 * inv_hc)
+                end
+            end
+        end
+    end
+end
+
 # y[t, c+NE*s] = res + out[t, c] * 2*sigm(inj[t, s+1] / HC). fc = 3 swaps the
 # stream index of inj, fc = 4 drops the factor 2 (negative controls only).
 @kernel cpu=false function _q4x_hc_combine_kernel!(y, res, out, inj, T::Int, NE::Int, HC::Int, fc::Int, n::Int)
@@ -1082,7 +1362,57 @@ function _q4x_dev_hc_mix(dm::LavaQwen4exp, x::Lava.LavaArray, pre::String;
     xn = _q4x_dev_group_rms!(_q4x_buf(dm, :hc_xn, (T, size(x, 2)), own), x, NE,
                              _q4x_dev_f32(dm, pre * "_norm.weight"), cfg.eps)
     dn_inj = pre * "_down_inject.weight"
+    up_name = pre * "_up.weight"
     if inject && haskey(dm.cpu.index, dn_inj)
+        dn_w = _q4x_dev(dm, dn_inj)
+        up_w = _q4x_dev(dm, up_name)
+        if dn_w isa LavaQ8Quant && up_w isa LavaQ8Quant &&
+           size(x, 2) == NE * HC && up_w.ne0 == 256 && (dn_w.ne0 & 255) == 0 &&
+           Int(Lava.device_subgroup_size()) == 32 && get(ENV, "GESSO_LAVA_CPU_ORDER_QUANT", "") != "1"
+            n_lo = dn_w.nrows - HC
+            lo = _q4x_buf(dm, :hc_lo, (T, n_lo), own)
+            inj = _q4x_buf(dm, :hc_inj, (T, HC), own)
+            mixed = _q4x_buf(dm, :hc_cur, (T, NE), own)
+            be = KA.get_backend(x)
+            if T == 1
+                rpw = _LQ8_LANES ÷ 32
+                _q4x_hc_dn_inj_split_q8_t1_kernel!(be)(
+                    lo, inj, dn_w.qs, dn_w.d, xn, n_lo, HC, dn_w.ne0, dn_w.nrows;
+                    ndrange=_LQ8_LANES * cld(dn_w.nrows, rpw), workgroupsize=(_LQ8_LANES,),
+                )
+                _q4x_hc_up_mix_q8_t1_kernel!(be)(
+                    mixed, up_w.qs, up_w.d, lo, xn, NE, HC;
+                    ndrange=_LQ8_LANES * cld(NE, rpw), workgroupsize=(_LQ8_LANES,),
+                )
+            else
+                t0 = 1
+                while t0 <= T
+                    rem = T - t0 + 1
+                    if rem <= 4
+                        _q4x_hc_dn_inj_split_q8_shmem_kernel!(be)(
+                            lo, inj, dn_w.qs, dn_w.d, xn, n_lo, HC, dn_w.ne0, dn_w.nrows, T, t0, Val(4);
+                            ndrange=256 * cld(dn_w.nrows, 8), workgroupsize=(256,),
+                        )
+                        _q4x_hc_up_mix_q8_shmem_kernel!(be)(
+                            mixed, up_w.qs, up_w.d, lo, xn, NE, HC, T, t0, Val(4);
+                            ndrange=256 * cld(NE, 8), workgroupsize=(256,),
+                        )
+                        t0 += 4
+                    else
+                        _q4x_hc_dn_inj_split_q8_shmem_kernel!(be)(
+                            lo, inj, dn_w.qs, dn_w.d, xn, n_lo, HC, dn_w.ne0, dn_w.nrows, T, t0, Val(8);
+                            ndrange=256 * cld(dn_w.nrows, 8), workgroupsize=(256,),
+                        )
+                        _q4x_hc_up_mix_q8_shmem_kernel!(be)(
+                            mixed, up_w.qs, up_w.d, lo, xn, NE, HC, T, t0, Val(8);
+                            ndrange=256 * cld(NE, 8), workgroupsize=(256,),
+                        )
+                        t0 += 8
+                    end
+                end
+            end
+            return mixed, inj
+        end
         di = _q4x_dmm(dm, xn, dn_inj, :hc_di, own)
         n_lo = size(di, 2) - HC
         lo = _q4x_buf(dm, :hc_lo, (T, n_lo), own)
@@ -1093,7 +1423,7 @@ function _q4x_dev_hc_mix(dm::LavaQwen4exp, x::Lava.LavaArray, pre::String;
         _q4x_run!(_q4x_silu_div_kernel!, lo, length(lo), lo, lo, 1.0f0 / Float32(HC))
         inj = inject ? _q4x_dmm(dm, xn, pre * "_inject.weight", :hc_inj, own) : nothing
     end
-    gate = _q4x_dmm(dm, lo, pre * "_up.weight", :hc_gate, own)
+    gate = _q4x_dmm(dm, lo, up_name, :hc_gate, own)
     mixed = _q4x_buf(dm, :hc_cur, (T, NE), own)
     _q4x_run!(_q4x_hc_mix_kernel!, mixed, T * NE, mixed, xn, gate, T, NE, HC)
     return mixed, inj

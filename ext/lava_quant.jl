@@ -185,6 +185,191 @@ end
     Float32(reinterpret(Float16, UInt16(W[i+1]) | (UInt16(W[i+2]) << 8)))
 @inline _lq_f32(W, i::Int) = reinterpret(Float32, _lq_u32(W, i))
 
+# Pure UInt32->Float32 IEEE-754 binary16 decode (zero-loop, avoids i16->double SPIR-V issues).
+@inline function _lq_f16_u32_bits(h::UInt32)::Float32
+    s = (h & UInt32(0x8000)) << 16
+    e = (h >> 10) & UInt32(0x1f)
+    m = h & UInt32(0x03ff)
+    if e == UInt32(0)
+        m == UInt32(0) && return reinterpret(Float32, s)
+        sub = Float32(m) * reinterpret(Float32, UInt32(0x33800000)) # 2^-24 exact
+        return reinterpret(Float32, s | reinterpret(UInt32, sub))
+    elseif e == UInt32(31)
+        return reinterpret(Float32, s | UInt32(0x7f800000) | (m << 13))
+    end
+    return reinterpret(Float32, s | ((e + UInt32(112)) << 23) | (m << 13))
+end
+
+# 32-bit word-coalesced readers for even byte offsets `boff` (0-based) on UInt32 buffers W32.
+@inline function _lq_u16_even(W32, boff::Int)::UInt32
+    w = @inbounds W32[(boff >> 2) + 1]
+    return (boff & 2) == 0 ? (w & UInt32(0xffff)) : (w >> 16)
+end
+
+@inline _lq_f16_even(W32, boff::Int)::Float32 = _lq_f16_u32_bits(_lq_u16_even(W32, boff))
+
+@inline function _lq_read_u32_even(W32, boff::Int)::UInt32
+    w_idx = (boff >> 2) + 1
+    (boff & 2) == 0 && return @inbounds W32[w_idx]
+    lo = @inbounds W32[w_idx]
+    hi = @inbounds W32[w_idx + 1]
+    return (lo >> 16) | (hi << 16)
+end
+
+@inline function _lq_grid_dec4(db::Float32, gw::UInt32, s4b::UInt32)
+    return (
+        db * Float32(gw & UInt32(0xff)) * ((s4b & UInt32(1)) != UInt32(0) ? -1.0f0 : 1.0f0),
+        db * Float32((gw >> 8) & UInt32(0xff)) * ((s4b & UInt32(2)) != UInt32(0) ? -1.0f0 : 1.0f0),
+        db * Float32((gw >> 16) & UInt32(0xff)) * ((s4b & UInt32(4)) != UInt32(0) ? -1.0f0 : 1.0f0),
+        db * Float32(gw >> 24) * ((s4b & UInt32(8)) != UInt32(0) ? -1.0f0 : 1.0f0),
+    )
+end
+
+# Bit-exact 4-elem-per-lane 32-bit word decoders on even superblock offset `b` (c in 0..63).
+@inline function _lq_iq4xs_dec4(W32, b::Int, c::Int, kv)
+    d = _lq_f16_even(W32, b)
+    sh = _lq_u16_even(W32, b + 2)
+    ib = c >> 3
+    r = (c & 7) << 2
+    sl_u16 = _lq_u16_even(W32, b + 4 + ((ib >> 2) << 1))
+    ls = ((sl_u16 >> (4 * (ib & 3))) & UInt32(15)) | (((sh >> (2 * ib)) & UInt32(3)) << 4)
+    dl = d * Float32(Int32(ls) - Int32(32))
+    qword = _lq_read_u32_even(W32, b + 8 + 16 * ib + (r & 15))
+    s = r >= 16 ? 4 : 0
+    return (
+        dl * @inbounds(kv[Int((qword >> s) & UInt32(15)) + 1]),
+        dl * @inbounds(kv[Int((qword >> (8 + s)) & UInt32(15)) + 1]),
+        dl * @inbounds(kv[Int((qword >> (16 + s)) & UInt32(15)) + 1]),
+        dl * @inbounds(kv[Int((qword >> (24 + s)) & UInt32(15)) + 1]),
+    )
+end
+
+@inline function _lq_iq3s_dec4(W32, b::Int, c::Int, g3)
+    k = c >> 3
+    l = (c >> 1) & 3
+    half = c & 1
+    d = _lq_f16_even(W32, b)
+    qh_u16 = _lq_u16_even(W32, b + 66 + ((k >> 1) << 1))
+    qh = (qh_u16 >> (8 * (k & 1))) & UInt32(0xff)
+    qs_u16 = _lq_u16_even(W32, b + 2 + 8 * k + 2 * l)
+    qsb = (qs_u16 >> (8 * half)) & UInt32(0xff)
+    gi = Int(qsb | ((qh << (8 - 2 * l - half)) & UInt32(256))) + _LQ_G3_S
+    sb_u16 = _lq_u16_even(W32, b + 74 + 4 * k + (l & 2))
+    s4b = (sb_u16 >> (8 * (l & 1) + 4 * half)) & UInt32(0x0f)
+    sc_u16 = _lq_u16_even(W32, b + 106 + ((k >> 2) << 1))
+    s4 = (sc_u16 >> (4 * (k & 3))) & UInt32(0x0f)
+    db = d * Float32(Int32(2) * Int32(s4) + Int32(1))
+    return _lq_grid_dec4(db, @inbounds(g3[gi + 1]), s4b)
+end
+
+@inline function _lq_iq2s_dec4(W32, b::Int, c::Int, g2)
+    ib32 = c >> 3
+    l = (c >> 1) & 3
+    half = c & 1
+    d = _lq_f16_even(W32, b)
+    qh_u16 = _lq_u16_even(W32, b + 66 + ((ib32 >> 1) << 1))
+    qh = (qh_u16 >> (8 * (ib32 & 1))) & UInt32(0xff)
+    qs_u16 = _lq_u16_even(W32, b + 2 + 4 * ib32 + (l & 2))
+    qsb = (qs_u16 >> (8 * (l & 1))) & UInt32(0xff)
+    gi = Int(qsb | ((qh << (8 - 2 * l)) & UInt32(0x300))) + _LQ_G2_S
+    sb_u16 = _lq_u16_even(W32, b + 34 + 4 * ib32 + (l & 2))
+    s4b = (sb_u16 >> (8 * (l & 1) + 4 * half)) & UInt32(0x0f)
+    sc_u16 = _lq_u16_even(W32, b + 74 + ((ib32 >> 1) << 1))
+    sc = (sc_u16 >> (8 * (ib32 & 1))) & UInt32(0xff)
+    s4 = l < 2 ? (sc & UInt32(0x0f)) : (sc >> 4)
+    db = d * (0.5f0 + Float32(s4)) * 0.25f0
+    gw = half == 0 ? @inbounds(g2[2 * gi + 1]) : @inbounds(g2[2 * gi + 2])
+    return _lq_grid_dec4(db, gw, s4b)
+end
+
+@inline function _lq_iq3xxs_dec4(W32, b::Int, c::Int, g3, ks)
+    ib32 = c >> 3
+    l = (c >> 1) & 3
+    half = c & 1
+    d = _lq_f16_even(W32, b)
+    aux = _lq_read_u32_even(W32, b + 66 + 4 * ib32)
+    db = d * (0.5f0 + Float32(aux >> 28)) * 0.5f0
+    signs = UInt32(@inbounds ks[Int((aux >> (7 * l)) & UInt32(0x7f)) + 1])
+    qs_u16 = _lq_u16_even(W32, b + 2 + 8 * ib32 + 2 * l)
+    gi = Int((qs_u16 >> (8 * half)) & UInt32(0xff)) + _LQ_G3_XXS
+    return _lq_grid_dec4(db, @inbounds(g3[gi + 1]), (signs >> (4 * half)) & UInt32(0x0f))
+end
+
+# 8-elem-per-lane 32-bit coalesced unpackers for 32-lane warps (lane in 0..31).
+@inline function _lq_iq3s_unpack8_u32(W32, b::Int, lane::Int, g3)
+    k = lane >> 2
+    l = lane & 3
+    d = _lq_f16_even(W32, b)
+    qh_u16 = _lq_u16_even(W32, b + 66 + ((k >> 1) << 1))
+    qh = (qh_u16 >> (8 * (k & 1))) & UInt32(0xff)
+    qs_u16 = _lq_u16_even(W32, b + 2 + 8 * k + 2 * l)
+    gi0 = Int((qs_u16 & UInt32(0xff)) | ((qh << (8 - 2 * l)) & UInt32(256))) + _LQ_G3_S
+    gi1 = Int((qs_u16 >> 8) | ((qh << (7 - 2 * l)) & UInt32(256))) + _LQ_G3_S
+    sb_u16 = _lq_u16_even(W32, b + 74 + 4 * k + (l & 2))
+    sb = (sb_u16 >> (8 * (l & 1))) & UInt32(0xff)
+    sc_u16 = _lq_u16_even(W32, b + 106 + ((k >> 2) << 1))
+    s4 = (sc_u16 >> (4 * (k & 3))) & UInt32(0x0f)
+    db = d * Float32(Int32(2) * Int32(s4) + Int32(1))
+    return (db, sb, @inbounds(g3[gi0 + 1]), @inbounds(g3[gi1 + 1]))
+end
+
+@inline function _lq_iq2s_unpack8_u32(W32, b::Int, lane::Int, g2)
+    ib32 = lane >> 2
+    l = lane & 3
+    d = _lq_f16_even(W32, b)
+    qh_u16 = _lq_u16_even(W32, b + 66 + ((ib32 >> 1) << 1))
+    qh = (qh_u16 >> (8 * (ib32 & 1))) & UInt32(0xff)
+    qs_u16 = _lq_u16_even(W32, b + 2 + 4 * ib32 + (l & 2))
+    qsb = (qs_u16 >> (8 * (l & 1))) & UInt32(0xff)
+    gi = Int(qsb | ((qh << (8 - 2 * l)) & UInt32(0x300))) + _LQ_G2_S
+    sb_u16 = _lq_u16_even(W32, b + 34 + 4 * ib32 + (l & 2))
+    sb = (sb_u16 >> (8 * (l & 1))) & UInt32(0xff)
+    sc_u16 = _lq_u16_even(W32, b + 74 + ((ib32 >> 1) << 1))
+    sc = (sc_u16 >> (8 * (ib32 & 1))) & UInt32(0xff)
+    s4 = l < 2 ? (sc & UInt32(0x0f)) : (sc >> 4)
+    db = d * (0.5f0 + Float32(s4)) * 0.25f0
+    return (db, sb, @inbounds(g2[2 * gi + 1]), @inbounds(g2[2 * gi + 2]))
+end
+
+@inline function _lq_iq3xxs_unpack8_u32(W32, b::Int, lane::Int, g3, ks)
+    ib32 = lane >> 2
+    l = lane & 3
+    d = _lq_f16_even(W32, b)
+    aux = _lq_read_u32_even(W32, b + 66 + 4 * ib32)
+    db = d * (0.5f0 + Float32(aux >> 28)) * 0.5f0
+    signs = UInt32(@inbounds ks[Int((aux >> (7 * l)) & UInt32(0x7f)) + 1])
+    qs_u16 = _lq_u16_even(W32, b + 2 + 8 * ib32 + 2 * l)
+    gi0 = Int(qs_u16 & UInt32(0xff)) + _LQ_G3_XXS
+    gi1 = Int(qs_u16 >> 8) + _LQ_G3_XXS
+    return (db, signs, @inbounds(g3[gi0 + 1]), @inbounds(g3[gi1 + 1]))
+end
+
+@inline _lq_dec4_eligible(kind::Int) =
+    kind == _LQ_KIND_IQ4_XS || kind == _LQ_KIND_IQ3_S || kind == _LQ_KIND_IQ2_S || kind == _LQ_KIND_IQ3_XXS
+@inline _lq_unpack8_eligible(kind::Int) =
+    kind == _LQ_KIND_IQ3_S || kind == _LQ_KIND_IQ2_S || kind == _LQ_KIND_IQ3_XXS
+
+@inline _lq_dec4_bsb(::Val{_LQ_KIND_IQ4_XS}) = 136
+@inline _lq_dec4_bsb(::Val{_LQ_KIND_IQ3_S}) = 110
+@inline _lq_dec4_bsb(::Val{_LQ_KIND_IQ2_S}) = 82
+@inline _lq_dec4_bsb(::Val{_LQ_KIND_IQ3_XXS}) = 98
+
+@inline _lq_dec4_spec(::Val{_LQ_KIND_IQ4_XS}, W32, b::Int, c::Int, kv, g2, g3, ks) =
+    _lq_iq4xs_dec4(W32, b, c, kv)
+@inline _lq_dec4_spec(::Val{_LQ_KIND_IQ3_S}, W32, b::Int, c::Int, kv, g2, g3, ks) =
+    _lq_iq3s_dec4(W32, b, c, g3)
+@inline _lq_dec4_spec(::Val{_LQ_KIND_IQ2_S}, W32, b::Int, c::Int, kv, g2, g3, ks) =
+    _lq_iq2s_dec4(W32, b, c, g2)
+@inline _lq_dec4_spec(::Val{_LQ_KIND_IQ3_XXS}, W32, b::Int, c::Int, kv, g2, g3, ks) =
+    _lq_iq3xxs_dec4(W32, b, c, g3, ks)
+
+@inline _lq_unpack8_spec(::Val{_LQ_KIND_IQ3_S}, W32, b::Int, lane::Int, g2, g3, ks) =
+    _lq_iq3s_unpack8_u32(W32, b, lane, g3)
+@inline _lq_unpack8_spec(::Val{_LQ_KIND_IQ2_S}, W32, b::Int, lane::Int, g2, g3, ks) =
+    _lq_iq2s_unpack8_u32(W32, b, lane, g2)
+@inline _lq_unpack8_spec(::Val{_LQ_KIND_IQ3_XXS}, W32, b::Int, lane::Int, g2, g3, ks) =
+    _lq_iq3xxs_unpack8_u32(W32, b, lane, g3, ks)
+
 # get_scale_min_k4: the 6-bit scale and minimum of sub-block j (0..7) of a
 # K-quant superblock whose 12 scale bytes start at byte `s`.
 @inline function _lq_scale_min(W, s::Int, j::Int)
@@ -965,6 +1150,76 @@ end
     _lq_sk_part!(part, ((r - 1) * SK + k) * B, lane, accs)
 end
 
+@kernel cpu=false function _lq_gemv_dec4_warp_xt_kernel!(
+    Y, W32, XT, kv, g2, g3, ks,
+    base::Int, ntok::Int, t0::Int, ne0::Int, nrows::Int, row_bytes::Int,
+    alpha::Float32, beta::Float32, ::Val{B}, ::Val{K},
+) where {B,K}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    r = (g - 1) * (128 ÷ sgs) + sgid + 1
+    r <= nrows || return
+    rowoff = base + (r - 1) * row_bytes
+    bsb = _lq_dec4_bsb(Val(K))
+    nsb = ne0 >> 8
+    accs = _lq_tzero(Val(B))
+    xb = (t0 - 1) * ne0
+    sb = 0
+    while sb < nsb
+        b = rowoff + sb * bsb
+        e0 = xb + sb * 256
+        c = lane
+        while c < 64
+            w0, w1, w2, w3 = _lq_dec4_spec(Val(K), W32, b, c, kv, g2, g3, ks)
+            accs = _lq_tq8_fma_xt(accs, w0, w1, w2, w3, XT, e0 + 4 * c, ne0)
+            c += sgs
+        end
+        sb += 1
+    end
+    idx0 = (r - 1) * ntok + t0 - 1
+    _lq_warp_store!(Y, idx0, lane, accs, alpha, beta, ntok - t0 + 1)
+end
+
+@kernel cpu=false function _lq_gemv_dec4_sk_xt_kernel!(
+    part, W32, XT, kv, g2, g3, ks,
+    base::Int, t0::Int, ne0::Int, nrows::Int, row_bytes::Int,
+    ::Val{B}, ::Val{K}, ::Val{SK},
+) where {B,K,SK}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    wid = (g - 1) * (128 ÷ sgs) + sgid + 1
+    wid <= nrows * SK || return
+    r = (wid - 1) ÷ SK + 1
+    k = (wid - 1) % SK
+    nsb = ne0 >> 8
+    csb = nsb ÷ SK
+    sb0 = k * csb
+    sb1 = (k + 1) * csb
+    rowoff = base + (r - 1) * row_bytes
+    bsb = _lq_dec4_bsb(Val(K))
+    accs = _lq_tzero(Val(B))
+    xb = (t0 - 1) * ne0
+    sb = sb0
+    while sb < sb1
+        b = rowoff + sb * bsb
+        e0 = xb + sb * 256
+        c = lane
+        while c < 64
+            w0, w1, w2, w3 = _lq_dec4_spec(Val(K), W32, b, c, kv, g2, g3, ks)
+            accs = _lq_tq8_fma_xt(accs, w0, w1, w2, w3, XT, e0 + 4 * c, ne0)
+            c += sgs
+        end
+        sb += 1
+    end
+    _lq_sk_part!(part, ((r - 1) * SK + k) * B, lane, accs)
+end
+
 @kernel cpu=false function _lq_sk_reduce_kernel!(
     Y, part, ntok::Int, t0::Int, nrows::Int, alpha::Float32, beta::Float32, ::Val{B}, ::Val{SK}
 ) where {B,SK}
@@ -1411,34 +1666,53 @@ end
 
 function _lq_launch_warp_xt!(Y, XT, W, base::Int, kind::Int, ntok::Int, t0::Int, ne0::Int,
                              nrows::Int, row_bytes::Int, alpha::Float32, beta::Float32,
-                             vb::Val{B}, vk::Val{K}) where {B,K}
+                             vb::Val{B}, vk::Val{K}; w32=nothing) where {B,K}
     tb = _lq_tables()
     be = Lava.KernelAbstractions.get_backend(XT)
     sgs = Int(Lava.device_subgroup_size())
     rpw = _LQ8_LANES ÷ sgs
     sk = (nrows <= 128 && ne0 >= 2048 && (ne0 % (16 * _lq_block_values(kind)) == 0)) ? 16 :
          (nrows <= 512 && ne0 >= 2048 && (ne0 % (4 * _lq_block_values(kind)) == 0)) ? 4 : 1
+    use_dec4 = w32 !== nothing && B <= 4 && _lq_dec4_eligible(kind) && (base & 1) == 0 && (row_bytes & 1) == 0 && (ne0 & 255) == 0
     if sk > 1
         vsk = Val(sk)
         part = _lq_scratch(Float32, :lq_sk, (nrows * sk * B,))
-        _lq_gemv_sk_xt_kernel!(be)(
-            part, W, XT, tb.kv, tb.g2, tb.g3, tb.ks,
-            kind, base, t0, ne0, nrows, row_bytes, vb, vk, vsk;
-            ndrange=_LQ8_LANES * cld(nrows * sk, rpw),
-            workgroupsize=(_LQ8_LANES,),
-        )
+        if use_dec4 && ((ne0 >> 8) % sk == 0)
+            _lq_gemv_dec4_sk_xt_kernel!(be)(
+                part, w32, XT, tb.kv, tb.g2, tb.g3, tb.ks,
+                base, t0, ne0, nrows, row_bytes, vb, vk, vsk;
+                ndrange=_LQ8_LANES * cld(nrows * sk, rpw),
+                workgroupsize=(_LQ8_LANES,),
+            )
+        else
+            _lq_gemv_sk_xt_kernel!(be)(
+                part, W, XT, tb.kv, tb.g2, tb.g3, tb.ks,
+                kind, base, t0, ne0, nrows, row_bytes, vb, vk, vsk;
+                ndrange=_LQ8_LANES * cld(nrows * sk, rpw),
+                workgroupsize=(_LQ8_LANES,),
+            )
+        end
         _lq_sk_reduce_kernel!(be)(
             Y, part, ntok, t0, nrows, alpha, beta, vb, vsk;
             ndrange=nrows * B,
             workgroupsize=(_LQ_LANES,),
         )
     else
-        _lq_gemv_warp_xt_kernel!(be)(
-            Y, W, XT, tb.kv, tb.g2, tb.g3, tb.ks,
-            kind, base, ntok, t0, ne0, nrows, row_bytes, alpha, beta, vb, vk;
-            ndrange=_LQ8_LANES * cld(nrows, rpw),
-            workgroupsize=(_LQ8_LANES,),
-        )
+        if use_dec4
+            _lq_gemv_dec4_warp_xt_kernel!(be)(
+                Y, w32, XT, tb.kv, tb.g2, tb.g3, tb.ks,
+                base, ntok, t0, ne0, nrows, row_bytes, alpha, beta, vb, vk;
+                ndrange=_LQ8_LANES * cld(nrows, rpw),
+                workgroupsize=(_LQ8_LANES,),
+            )
+        else
+            _lq_gemv_warp_xt_kernel!(be)(
+                Y, W, XT, tb.kv, tb.g2, tb.g3, tb.ks,
+                kind, base, ntok, t0, ne0, nrows, row_bytes, alpha, beta, vb, vk;
+                ndrange=_LQ8_LANES * cld(nrows, rpw),
+                workgroupsize=(_LQ8_LANES,),
+            )
+        end
     end
     return Y
 end
@@ -1449,7 +1723,7 @@ function _lq_gemv!(Y, X, q::LavaBlockQuant; xt=nothing)
     if ntok <= 1
         return _lq_launch_warp_xt!(
             Y, X, q.data, 0, q.kind, ntok, 1, q.ne0, q.nrows, q.row_bytes,
-            1.0f0, 0.0f0, Val(1), vk,
+            1.0f0, 0.0f0, Val(1), vk; w32=q.data_u32,
         )
     end
     XT = xt === nothing ? _lq_get_xt(X) : xt
@@ -1457,19 +1731,19 @@ function _lq_gemv!(Y, X, q::LavaBlockQuant; xt=nothing)
     while t0 <= ntok
         rem = ntok - t0 + 1
         if rem >= 16 || (rem >= 9 && ntok <= 16 && size(XT, 2) >= t0 + 15)
-            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(16), vk)
+            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(16), vk; w32=q.data_u32)
             t0 += 16
         elseif rem >= 8
-            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(8), vk)
+            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(8), vk; w32=q.data_u32)
             t0 += 8
         elseif rem >= 4
-            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(4), vk)
+            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(4), vk; w32=q.data_u32)
             t0 += 4
         elseif rem >= 2
-            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(2), vk)
+            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(2), vk; w32=q.data_u32)
             t0 += 2
         else
-            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(1), vk)
+            _lq_launch_warp_xt!(Y, XT, q.data, 0, q.kind, ntok, t0, q.ne0, q.nrows, q.row_bytes, 1.0f0, 0.0f0, Val(1), vk; w32=q.data_u32)
             t0 += 1
         end
     end

@@ -759,6 +759,58 @@ else
                     got_cpu_f32_8 = zeros(Float32, 8, hq)
                     _HOT_INF._q4x_moe_f32!(got_cpu_f32_8, xh8, Rq, qgate, qup, qdown, nused_q)
                     @test maximum(abs, got_mix .- got_cpu_f32_8) < 1.0e-4
+
+                    # 3. T=1 _lhot_moe_decode! all-hits u32 path matches CPU F32 to < 1e-4.
+                    for e in 5:6
+                        _HOT_EXT._lhot_fill!(layer, e, e)
+                        layer.slot_of[e] = e
+                        layer.expert_in[e] = e
+                    end
+                    x1h = randn(rngiq, Float32, 1, hq) .* 0.1f0
+                    y1d = Lava.LavaArray{Float32}(zeros(Float32, 1, hq))
+                    _HOT_EXT._lhot_moe_decode!(y1d, Lava.LavaArray{Float32}(x1h), x1h, Rq, qgate, qup, qdown, nused_q)
+                    Lava.KernelAbstractions.synchronize(_HOT_EXT.KALava())
+                    y1_ref = zeros(Float32, 1, hq)
+                    _HOT_INF._q4x_moe_f32!(y1_ref, x1h, Rq, qgate, qup, qdown, nused_q)
+                    @test maximum(abs, Array(y1d) .- y1_ref) < 1.0e-4
+                end
+            end
+        end
+
+        @testset "u32 dec4 & unpack8 decoders are 0x0 ULP bit-exact vs _lq_elem" begin
+            tb = _HOT_EXT._lq_tables()
+            kv_h = Float32.(_HOT_EXT._LQ_KVALUES_IQ4NL)
+            g2_h = Array(tb.g2); g3_h = Array(tb.g3); ks_h = Array(tb.ks)
+            for (kind, bsz) in (
+                (_HOT_EXT._LQ_KIND_IQ4_XS, 136),
+                (_HOT_EXT._LQ_KIND_IQ3_S, 110),
+                (_HOT_EXT._LQ_KIND_IQ2_S, 82),
+                (_HOT_EXT._LQ_KIND_IQ3_XXS, 98),
+            )
+                raw = rand(rngiq, UInt8, 4 * bsz)
+                raw32 = reinterpret(UInt32, raw)
+                for sb in 0:3
+                    b = sb * bsz
+                    for c in 0:63
+                        w4 = _HOT_EXT._lq_dec4_spec(Val(kind), raw32, b, c, kv_h, g2_h, g3_h, ks_h)
+                        for j in 0:3
+                            r = _HOT_EXT._lq_elem(kind, raw, kv_h, g2_h, g3_h, ks_h, b, 4 * c + j)
+                            @test reinterpret(UInt32, w4[j+1]) == reinterpret(UInt32, r)
+                        end
+                    end
+                    if _HOT_EXT._lq_unpack8_eligible(kind)
+                        for lane in 0:31
+                            db, sg, gw0, gw1 = _HOT_EXT._lq_unpack8_spec(Val(kind), raw32, b, lane, g2_h, g3_h, ks_h)
+                            u0 = _HOT_EXT._lq_grid_dec4(db, gw0, sg & UInt32(0x0f))
+                            u1 = _HOT_EXT._lq_grid_dec4(db, gw1, (sg >> 4) & UInt32(0x0f))
+                            for j in 0:3
+                                r0 = _HOT_EXT._lq_elem(kind, raw, kv_h, g2_h, g3_h, ks_h, b, 8 * lane + j)
+                                r1 = _HOT_EXT._lq_elem(kind, raw, kv_h, g2_h, g3_h, ks_h, b, 8 * lane + 4 + j)
+                                @test reinterpret(UInt32, u0[j+1]) == reinterpret(UInt32, r0)
+                                @test reinterpret(UInt32, u1[j+1]) == reinterpret(UInt32, r1)
+                            end
+                        end
+                    end
                 end
             end
         end

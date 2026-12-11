@@ -1247,12 +1247,14 @@ function _lqf_matmul_nt!(Y_nt, X_nt, q::LavaBlockQuant)
             return true
         elseif q.kind == _LQ_KIND_IQ3_XXS
             tb = _lq_tables()
-            _lqf_iq3xxs_t1_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes;
+            warg = (q.data_u32 !== nothing && (q.row_bytes & 1) == 0) ? (q.data_u32::Lava.LavaArray{UInt32, 1}) : q.data
+            _lqf_iq3xxs_t1_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes;
                 ndrange=ng * _LQF_LANES, workgroupsize=(_LQF_LANES,))
             return true
         elseif q.kind == _LQ_KIND_IQ3_S
             tb = _lq_tables()
-            _lqf_iq3s_t1_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes;
+            warg = (q.data_u32 !== nothing && (q.row_bytes & 1) == 0) ? (q.data_u32::Lava.LavaArray{UInt32, 1}) : q.data
+            _lqf_iq3s_t1_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes;
                 ndrange=ng * _LQF_LANES, workgroupsize=(_LQF_LANES,))
             return true
         else
@@ -1304,25 +1306,27 @@ function _lqf_matmul_nt!(Y_nt, X_nt, q::LavaBlockQuant)
         end
     elseif q.kind == _LQ_KIND_IQ3_XXS
         tb = _lq_tables()
+        warg = (q.data_u32 !== nothing && (q.row_bytes & 1) == 0) ? (q.data_u32::Lava.LavaArray{UInt32, 1}) : q.data
         ng8 = cld(q.nrows, 8)
         if ntok == 4
-            _lqf_iq3xxs_nt_shmem_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes, Val(4);
+            _lqf_iq3xxs_nt_shmem_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes, Val(4);
                 ndrange=ng8 * 256, workgroupsize=(256,))
             return true
         elseif ntok == 8
-            _lqf_iq3xxs_nt_shmem_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes, Val(8);
+            _lqf_iq3xxs_nt_shmem_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, tb.ks, q.ne0, q.nrows, q.row_bytes, Val(8);
                 ndrange=ng8 * 256, workgroupsize=(256,))
             return true
         end
     elseif q.kind == _LQ_KIND_IQ3_S
         tb = _lq_tables()
+        warg = (q.data_u32 !== nothing && (q.row_bytes & 1) == 0) ? (q.data_u32::Lava.LavaArray{UInt32, 1}) : q.data
         ng8 = cld(q.nrows, 8)
         if ntok == 4
-            _lqf_iq3s_nt_shmem_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes, Val(4);
+            _lqf_iq3s_nt_shmem_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes, Val(4);
                 ndrange=ng8 * 256, workgroupsize=(256,))
             return true
         elseif ntok == 8
-            _lqf_iq3s_nt_shmem_kernel!(backend)(Y_nt, q.data, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes, Val(8);
+            _lqf_iq3s_nt_shmem_kernel!(backend)(Y_nt, warg, X_nt, tb.g3, q.ne0, q.nrows, q.row_bytes, Val(8);
                 ndrange=ng8 * 256, workgroupsize=(256,))
             return true
         end
@@ -1449,6 +1453,9 @@ end
     end
 end
 
+@inline _lqf_iq3xxs_unpack8(W32::AbstractVector{UInt32}, b::Int, lane::Int, g3, ks) =
+    _lq_iq3xxs_unpack8_u32(W32, b, lane, g3, ks)
+
 @inline function _lqf_iq3xxs_unpack8(W, b::Int, lane::Int, g3, ks)
     ib32 = lane >> 2; l = lane & 3
     @inbounds begin
@@ -1463,6 +1470,9 @@ end
         return (db, signs, wlo, whi)
     end
 end
+
+@inline _lqf_iq3s_unpack8(W32::AbstractVector{UInt32}, b::Int, lane::Int, g3) =
+    _lq_iq3s_unpack8_u32(W32, b, lane, g3)
 
 @inline function _lqf_iq3s_unpack8(W, b::Int, lane::Int, g3)
     k = lane >> 2; l = lane & 3

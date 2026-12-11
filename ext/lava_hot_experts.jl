@@ -64,6 +64,9 @@ mutable struct _LavaHotLayer
     pg::Any                       # device GpuQuantSlice per projection, nothing when nslots == 0
     pu::Any
     pd::Any
+    pg_u32::Union{Nothing,Lava.LavaArray{UInt32,1}} # UInt32 derived views when 4-byte aligned, else nothing
+    pu_u32::Union{Nothing,Lava.LavaArray{UInt32,1}}
+    pd_u32::Union{Nothing,Lava.LavaArray{UInt32,1}}
     slot_of::Vector{Int}          # expert -> slot, 0 when not resident
     expert_in::Vector{Int}        # slot -> expert, 0 when empty
     free::Vector{Int}
@@ -229,6 +232,11 @@ function _lhot_layer!(gate, up, down, nlayers::Int)
     return hot
 end
 
+function _lhot_u32_view(data::Lava.LavaArray{UInt8,1})
+    (data.offset & 3) == 0 && (length(data) & 3) == 0 && length(data) >= 4 || return nothing
+    return Lava.GPUArrays.derive(UInt32, data, (length(data) >> 2,), 0)
+end
+
 function _lhot_state(gate, up, down)
     nexp = gate.n_exp
     h = gate.ne0
@@ -239,6 +247,9 @@ function _lhot_state(gate, up, down)
         down,
         false,
         0,
+        nothing,
+        nothing,
+        nothing,
         nothing,
         nothing,
         nothing,
@@ -298,6 +309,9 @@ function _lhot_alloc!(hot::_LavaHotLayer, nlayers::Int)
     end
     hot.nslots = nslots
     hot.pg, hot.pu, hot.pd = pg, pu, pd
+    hot.pg_u32 = pg === nothing ? nothing : _lhot_u32_view(pg.data)
+    hot.pu_u32 = pu === nothing ? nothing : _lhot_u32_view(pu.data)
+    hot.pd_u32 = pd === nothing ? nothing : _lhot_u32_view(pd.data)
     fill!(hot.slot_of, 0)
     hot.expert_in = zeros(Int, nslots)
     hot.free = collect(nslots:-1:1)
@@ -375,7 +389,11 @@ function _lhot_suspend!()
         for p in (hot.pg, hot.pu, hot.pd)
             p === nothing || Lava.unsafe_free!(p.data)
         end
+        for u in (hot.pg_u32, hot.pu_u32, hot.pd_u32)
+            u === nothing || Lava.unsafe_free!(u)
+        end
         hot.pg = hot.pu = hot.pd = nothing
+        hot.pg_u32 = hot.pu_u32 = hot.pd_u32 = nothing
         hot.nslots = 0
         fill!(hot.slot_of, 0)
         hot.expert_in = Int[]
@@ -606,6 +624,126 @@ end
     end
 end
 
+# Lock-free 1-subgroup-per-(hit, row) u32-coalesced gate+up+SwiGLU for T=1 decode.
+@kernel cpu=false function _lhot_gateup_dec4_warp_k!(
+    A, Wg32, Wu32, X, kv, g2, g3, ks,
+    ne0::Int, ff::Int, bpe_g::Int, bpe_u::Int, rb_g::Int, rb_u::Int, n::Int,
+    s1::Int, s2::Int, s3::Int, s4::Int, s5::Int, s6::Int, s7::Int, s8::Int,
+    ::Val{KG}, ::Val{KU}, ::Val{U8},
+) where {KG,KU,U8}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    r = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    r <= ff * n || return
+    j = (r - 1) ÷ ff + 1
+    row = (r - 1) % ff
+    s = _lhot_pick(j, s1, s2, s3, s4, s5, s6, s7, s8)
+    og = (s - 1) * bpe_g + row * rb_g
+    ou = (s - 1) * bpe_u + row * rb_u
+    bsb_g = _lq_dec4_bsb(Val(KG))
+    bsb_u = _lq_dec4_bsb(Val(KU))
+    nsb = ne0 >> 8
+    ag = 0.0f0
+    au = 0.0f0
+    sb = 0
+    if U8
+        while sb < nsb
+            dbg, sgg, gw0, gw1 = _lq_unpack8_spec(Val(KG), Wg32, og + sb * bsb_g, lane, g2, g3, ks)
+            dbu, sgu, uw0, uw1 = _lq_unpack8_spec(Val(KU), Wu32, ou + sb * bsb_u, lane, g2, g3, ks)
+            xb = sb * 256 + 8 * lane + 1
+            x0 = X[xb]; x1 = X[xb+1]; x2 = X[xb+2]; x3 = X[xb+3]
+            g0, g1, g2v, g3v = _lq_grid_dec4(dbg, gw0, sgg & UInt32(0x0f))
+            u0, u1, u2, u3 = _lq_grid_dec4(dbu, uw0, sgu & UInt32(0x0f))
+            ag += g0 * x0 + g1 * x1 + g2v * x2 + g3v * x3
+            au += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3
+            x4 = X[xb+4]; x5 = X[xb+5]; x6 = X[xb+6]; x7 = X[xb+7]
+            g4, g5, g6, g7 = _lq_grid_dec4(dbg, gw1, (sgg >> 4) & UInt32(0x0f))
+            u4, u5, u6, u7 = _lq_grid_dec4(dbu, uw1, (sgu >> 4) & UInt32(0x0f))
+            ag += g4 * x4 + g5 * x5 + g6 * x6 + g7 * x7
+            au += u4 * x4 + u5 * x5 + u6 * x6 + u7 * x7
+            sb += 1
+        end
+    else
+        while sb < nsb
+            bg_sb = og + sb * bsb_g
+            bu_sb = ou + sb * bsb_u
+            c = lane
+            while c < 64
+                g0, g1, g2v, g3v = _lq_dec4_spec(Val(KG), Wg32, bg_sb, c, kv, g2, g3, ks)
+                u0, u1, u2, u3 = _lq_dec4_spec(Val(KU), Wu32, bu_sb, c, kv, g2, g3, ks)
+                xb = sb * 256 + 4 * c + 1
+                x0 = X[xb]; x1 = X[xb+1]; x2 = X[xb+2]; x3 = X[xb+3]
+                ag += g0 * x0 + g1 * x1 + g2v * x2 + g3v * x3
+                au += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3
+                c += sgs
+            end
+            sb += 1
+        end
+    end
+    rg = Lava.subgroup_add(ag)
+    ru = Lava.subgroup_add(au)
+    lane == 0 && (A[r] = (rg / (1.0f0 + exp(-rg))) * ru)
+end
+
+@kernel cpu=false function _lhot_down_dec4_warp_k!(
+    Y, Wd32, A, kv, g2, g3, ks,
+    ff::Int, h::Int, bpe::Int, rb::Int, nh::Int, beta::Float32,
+    s1::Int, s2::Int, s3::Int, s4::Int, s5::Int, s6::Int, s7::Int, s8::Int,
+    w1::Float32, w2::Float32, w3::Float32, w4::Float32,
+    w5::Float32, w6::Float32, w7::Float32, w8::Float32,
+    ::Val{KD}, ::Val{U8},
+) where {KD,U8}
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    sgs = Int(Lava.subgroup_size())
+    sgid = (tl - 1) ÷ sgs
+    lane = Int(Lava.subgroup_lane())
+    r = (g - 1) * (_LQ8_LANES ÷ sgs) + sgid + 1
+    r <= h || return
+    bsb = _lq_dec4_bsb(Val(KD))
+    nsb = ff >> 8
+    acc = 0.0f0
+    for j in 1:nh
+        s = _lhot_pick(j, s1, s2, s3, s4, s5, s6, s7, s8)
+        w = _lhot_pick(j, w1, w2, w3, w4, w5, w6, w7, w8)
+        off = (s - 1) * bpe + (r - 1) * rb
+        a0 = (j - 1) * ff
+        part_j = 0.0f0
+        sb = 0
+        if U8
+            while sb < nsb
+                dbd, sgd, dw0, dw1 = _lq_unpack8_spec(Val(KD), Wd32, off + sb * bsb, lane, g2, g3, ks)
+                ab = a0 + sb * 256 + 8 * lane + 1
+                d0, d1, d2, d3 = _lq_grid_dec4(dbd, dw0, sgd & UInt32(0x0f))
+                part_j += d0 * A[ab] + d1 * A[ab+1] + d2 * A[ab+2] + d3 * A[ab+3]
+                d4, d5, d6, d7 = _lq_grid_dec4(dbd, dw1, (sgd >> 4) & UInt32(0x0f))
+                part_j += d4 * A[ab+4] + d5 * A[ab+5] + d6 * A[ab+6] + d7 * A[ab+7]
+                sb += 1
+            end
+        else
+            while sb < nsb
+                bd_sb = off + sb * bsb
+                c = lane
+                while c < 64
+                    d0, d1, d2, d3 = _lq_dec4_spec(Val(KD), Wd32, bd_sb, c, kv, g2, g3, ks)
+                    ab = a0 + sb * 256 + 4 * c + 1
+                    part_j += d0 * A[ab] + d1 * A[ab+1] + d2 * A[ab+2] + d3 * A[ab+3]
+                    c += sgs
+                end
+                sb += 1
+            end
+        end
+        acc += w * part_j
+    end
+    red = Lava.subgroup_add(acc)
+    if lane == 0
+        Y[r] = beta == 0.0f0 ? red : red + beta * Y[r]
+    end
+end
+
 # acc = sum over the token's hits of w_j * expert_j(xv), on the device.
 function _lhot_hits!(acc, xv, hot::_LavaHotLayer, nh::Int)
     pg, pu, pd = hot.pg, hot.pu, hot.pd
@@ -616,31 +754,61 @@ function _lhot_hits!(acc, xv, hot::_LavaHotLayer, nh::Int)
     kg = _lq_expert_kind(pg.ggml_type)
     ku = _lq_expert_kind(pu.ggml_type)
     kd = _lq_expert_kind(pd.ggml_type)
+    rb_g, rb_u, rb_d = pg.bytes_per_expert ÷ ff, pu.bytes_per_expert ÷ ff, pd.bytes_per_expert ÷ h
+    use_gu_dec4 = hot.pg_u32 !== nothing && hot.pu_u32 !== nothing &&
+                  _lq_dec4_eligible(kg) && _lq_dec4_eligible(ku) &&
+                  (h & 255) == 0 && (rb_g & 1) == 0 && (rb_u & 1) == 0
+    use_dn_dec4 = hot.pd_u32 !== nothing && _lq_dec4_eligible(kd) &&
+                  (ff & 255) == 0 && (rb_d & 1) == 0
+    sgs = Int(Lava.device_subgroup_size())
+    rpw = _LQ8_LANES ÷ sgs
     A = _lq_scratch(Float32, :lhot_a, (ff * _LHOT_BATCH,))
-    gateup = _lhot_gateup_kernel!(be)
-    down = _lhot_down_kernel!(be)
+    gateup = use_gu_dec4 ? nothing : _lhot_gateup_kernel!(be)
+    down = use_dn_dec4 ? nothing : _lhot_down_kernel!(be)
+    vkg, vku, vkd = _lq_spec_val(kg), _lq_spec_val(ku), _lq_spec_val(kd)
+    vgu_u8 = (sgs == 32 && _lq_unpack8_eligible(kg) && _lq_unpack8_eligible(ku)) ? Val(true) : Val(false)
+    vdn_u8 = (sgs == 32 && _lq_unpack8_eligible(kd)) ? Val(true) : Val(false)
     j0 = 0
     while j0 < nh
         n = min(_LHOT_BATCH, nh - j0)
-        s = ntuple(k -> k <= n ? hot.hit_s[j0+k] : 1, _LHOT_BATCH)
-        w = ntuple(k -> k <= n ? hot.hit_w[j0+k] : 0.0f0, _LHOT_BATCH)
-        gateup(
-            A, pg.data, pu.data, xv, tb.kv, tb.g2, tb.g3, tb.ks,
-            kg, ku, h, ff,
-            pg.bytes_per_expert, pu.bytes_per_expert,
-            pg.bytes_per_expert ÷ ff, pu.bytes_per_expert ÷ ff,
-            s...;
-            ndrange=_LQ_LANES * ff * n,
-            workgroupsize=(_LQ_LANES,),
-        )
-        down(
-            acc, pd.data, A, tb.kv, tb.g2, tb.g3, tb.ks,
-            kd, ff, pd.bytes_per_expert, pd.bytes_per_expert ÷ h, n,
-            j0 == 0 ? 0.0f0 : 1.0f0,
-            s..., w...;
-            ndrange=_LQ_LANES * h,
-            workgroupsize=(_LQ_LANES,),
-        )
+        base_j = j0
+        s = ntuple(k -> k <= n ? hot.hit_s[base_j+k] : 1, _LHOT_BATCH)
+        w = ntuple(k -> k <= n ? hot.hit_w[base_j+k] : 0.0f0, _LHOT_BATCH)
+        if use_gu_dec4
+            _lhot_gateup_dec4_warp_k!(be)(
+                A, hot.pg_u32, hot.pu_u32, xv, tb.kv, tb.g2, tb.g3, tb.ks,
+                h, ff, pg.bytes_per_expert, pu.bytes_per_expert, rb_g, rb_u, n,
+                s..., vkg, vku, vgu_u8;
+                ndrange=_LQ8_LANES * cld(ff * n, rpw), workgroupsize=(_LQ8_LANES,),
+            )
+        else
+            gateup(
+                A, pg.data, pu.data, xv, tb.kv, tb.g2, tb.g3, tb.ks,
+                kg, ku, h, ff,
+                pg.bytes_per_expert, pu.bytes_per_expert, rb_g, rb_u,
+                s...;
+                ndrange=_LQ_LANES * ff * n,
+                workgroupsize=(_LQ_LANES,),
+            )
+        end
+        if use_dn_dec4
+            _lhot_down_dec4_warp_k!(be)(
+                acc, hot.pd_u32, A, tb.kv, tb.g2, tb.g3, tb.ks,
+                ff, h, pd.bytes_per_expert, rb_d, n,
+                j0 == 0 ? 0.0f0 : 1.0f0,
+                s..., w..., vkd, vdn_u8;
+                ndrange=_LQ8_LANES * cld(h, rpw), workgroupsize=(_LQ8_LANES,),
+            )
+        else
+            down(
+                acc, pd.data, A, tb.kv, tb.g2, tb.g3, tb.ks,
+                kd, ff, pd.bytes_per_expert, rb_d, n,
+                j0 == 0 ? 0.0f0 : 1.0f0,
+                s..., w...;
+                ndrange=_LQ_LANES * h,
+                workgroupsize=(_LQ_LANES,),
+            )
+        end
         j0 += n
     end
     return acc
@@ -797,6 +965,9 @@ mutable struct _LhotMissSlab
     pg::Lava.LavaArray{UInt8,1}
     pu::Lava.LavaArray{UInt8,1}
     pd::Lava.LavaArray{UInt8,1}
+    pg_u32::Union{Nothing,Lava.LavaArray{UInt32,1}}
+    pu_u32::Union{Nothing,Lava.LavaArray{UInt32,1}}
+    pd_u32::Union{Nothing,Lava.LavaArray{UInt32,1}}
     cap_bg::Int
     cap_bu::Int
     cap_bd::Int
@@ -817,6 +988,9 @@ function _lhot_free_miss_slab!()
     KA.synchronize(KALava())
     for arr in (s.pg, s.pu, s.pd, s.plan_bar)
         Lava.unsafe_free!(arr)
+    end
+    for arr in (s.pg_u32, s.pu_u32, s.pd_u32)
+        arr === nothing || Lava.unsafe_free!(arr)
     end
     Lava.vk_free!(s.staging_vk)
     return nothing
@@ -850,7 +1024,11 @@ function _lhot_miss_slab(gate, up, down, need_plan::Int)
     pd = _lhot_slab_u8(_LHOT_MISS_SLOTS * max_bd)
     plan_bar = _lhot_slab_u32(plan_cap)
     staging_vk = Lava.host_buffer(bq, stage_cap)
-    slab = _LhotMissSlab(pg, pu, pd, max_bg, max_bu, max_bd, plan_bar, plan_cap, staging_vk, stage_cap)
+    slab = _LhotMissSlab(
+        pg, pu, pd,
+        _lhot_u32_view(pg), _lhot_u32_view(pu), _lhot_u32_view(pd),
+        max_bg, max_bu, max_bd, plan_bar, plan_cap, staging_vk, stage_cap,
+    )
     _LHOT_MISS_SLAB[] = slab
     return slab
 end
@@ -873,7 +1051,7 @@ function _lhot_win_plan_buf(need_elems::Int)
     return cur::Lava.LavaArray{UInt32,1}
 end
 
-function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int, max_mu::Int)
+function _lhot_win_scratch(T::Int, h::Int, n_exp::Int, nslots::Int, max_u::Int, max_mu::Int=max_u)
     s = _LHOT_WIN_SCRATCH
     length(s.cpu_mask) < n_exp && resize!(s.cpu_mask, n_exp)
     length(s.live) < T && resize!(s.live, T)
@@ -1394,23 +1572,8 @@ end
     )
 end
 
-@inline function _lhot_iq4xs_dec4(W, b::Int, c::Int, kv)
-    d = _lq_f16(W, b)
-    sh = _lq_u8(W, b + 2) | (_lq_u8(W, b + 3) << 8)
-    ib = c >> 3
-    r = (c & 7) << 2
-    sl = _lq_u8(W, b + 4 + (ib >> 1))
-    ls = ((sl >> (4 * (ib & 1))) & Int32(15)) | (((sh >> (2 * ib)) & Int32(3)) << 4)
-    dl = d * Float32(ls - Int32(32))
-    qword = _lq_u32(W, b + 8 + 16 * ib + (r & 15))
-    s = r >= 16 ? 4 : 0
-    return (
-        dl * kv[Int((qword>>s)&UInt32(15))+1],
-        dl * kv[Int((qword>>(8+s))&UInt32(15))+1],
-        dl * kv[Int((qword>>(16+s))&UInt32(15))+1],
-        dl * kv[Int((qword>>(24+s))&UInt32(15))+1],
-    )
-end
+@inline _lhot_iq4xs_dec4(W32::AbstractVector{UInt32}, b::Int, c::Int, kv) =
+    _lq_iq4xs_dec4(W32, b, c, kv)
 
 # Lock-free one-subgroup-per-(uid, row) windowed gate+up+SwiGLU reading XT (ne0, T).
 # Fast paths for 1-token and 2-token masks perform a single weight sweep across any T,
@@ -1498,12 +1661,12 @@ end
     end
 end
 
-# 4-way superblock-coalesced warp-per-(uid, row) gate+up+SwiGLU for IQ4_XS banks (ne0 % 256 == 0).
-@kernel cpu=false function _lhot_win_gu_iq4xs4_warp_k!(
-    A, Wg, Wu, XT, plan, kv, ne0::Int, ff::Int,
+# Unified 32-bit word-coalesced superblock gate+up+SwiGLU for IQ4_XS/IQ3_S/IQ2_S/IQ3_XXS (ne0 % 256 == 0).
+@kernel cpu=false function _lhot_win_gu_dec4_warp_k!(
+    A, Wg32, Wu32, XT, plan, kv, g2, g3, ks, ne0::Int, ff::Int,
     bpe_g::Int, bpe_u::Int, rb_g::Int, rb_u::Int,
-    nu::Int, T::Int, ::Val{CB},
-) where {CB}
+    nu::Int, T::Int, ::Val{CB}, ::Val{KG}, ::Val{KU}, ::Val{U8},
+) where {CB,KG,KU,U8}
     tl = @index(Local, Linear)
     g = @index(Group, Linear)
     sgs = Int(Lava.subgroup_size())
@@ -1517,6 +1680,8 @@ end
     mask = plan[nu+uid]
     og = (s - 1) * bpe_g + row * rb_g
     ou = (s - 1) * bpe_u + row * rb_u
+    bsb_g = _lq_dec4_bsb(Val(KG))
+    bsb_u = _lq_dec4_bsb(Val(KU))
     nsb = ne0 >> 8
     nact = count_ones(mask)
     if nact == 1
@@ -1525,18 +1690,39 @@ end
         au = 0.0f0
         xoff = (t - 1) * ne0 + 1
         sb = 0
-        while sb < nsb
-            c = lane
-            while c < 64
-                g0, g1, g2v, g3v = _lhot_iq4xs_dec4(Wg, og + sb * 136, c, kv)
-                u0, u1, u2, u3 = _lhot_iq4xs_dec4(Wu, ou + sb * 136, c, kv)
-                xb = xoff + sb * 256 + 4 * c
+        if U8
+            while sb < nsb
+                dbg, sgg, gw0, gw1 = _lq_unpack8_spec(Val(KG), Wg32, og + sb * bsb_g, lane, g2, g3, ks)
+                dbu, sgu, uw0, uw1 = _lq_unpack8_spec(Val(KU), Wu32, ou + sb * bsb_u, lane, g2, g3, ks)
+                xb = xoff + sb * 256 + 8 * lane
                 x0 = XT[xb]; x1 = XT[xb+1]; x2 = XT[xb+2]; x3 = XT[xb+3]
+                g0, g1, g2v, g3v = _lq_grid_dec4(dbg, gw0, sgg & UInt32(0x0f))
+                u0, u1, u2, u3 = _lq_grid_dec4(dbu, uw0, sgu & UInt32(0x0f))
                 ag += g0 * x0 + g1 * x1 + g2v * x2 + g3v * x3
                 au += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3
-                c += sgs
+                x4 = XT[xb+4]; x5 = XT[xb+5]; x6 = XT[xb+6]; x7 = XT[xb+7]
+                g4, g5, g6, g7 = _lq_grid_dec4(dbg, gw1, (sgg >> 4) & UInt32(0x0f))
+                u4, u5, u6, u7 = _lq_grid_dec4(dbu, uw1, (sgu >> 4) & UInt32(0x0f))
+                ag += g4 * x4 + g5 * x5 + g6 * x6 + g7 * x7
+                au += u4 * x4 + u5 * x5 + u6 * x6 + u7 * x7
+                sb += 1
             end
-            sb += 1
+        else
+            while sb < nsb
+                bg_sb = og + sb * bsb_g
+                bu_sb = ou + sb * bsb_u
+                c = lane
+                while c < 64
+                    g0, g1, g2v, g3v = _lq_dec4_spec(Val(KG), Wg32, bg_sb, c, kv, g2, g3, ks)
+                    u0, u1, u2, u3 = _lq_dec4_spec(Val(KU), Wu32, bu_sb, c, kv, g2, g3, ks)
+                    xb = xoff + sb * 256 + 4 * c
+                    x0 = XT[xb]; x1 = XT[xb+1]; x2 = XT[xb+2]; x3 = XT[xb+3]
+                    ag += g0 * x0 + g1 * x1 + g2v * x2 + g3v * x3
+                    au += u0 * x0 + u1 * x1 + u2 * x2 + u3 * x3
+                    c += sgs
+                end
+                sb += 1
+            end
         end
         rg = Lava.subgroup_add(ag)
         ru = Lava.subgroup_add(au)
@@ -1549,12 +1735,13 @@ end
         x1b = (t1 - 1) * ne0 + 1
         x2b = (t2 - 1) * ne0 + 1
         sb = 0
-        while sb < nsb
-            c = lane
-            while c < 64
-                g0, g1, g2v, g3v = _lhot_iq4xs_dec4(Wg, og + sb * 136, c, kv)
-                u0, u1, u2, u3 = _lhot_iq4xs_dec4(Wu, ou + sb * 136, c, kv)
-                off_c = sb * 256 + 4 * c
+        if U8
+            while sb < nsb
+                dbg, sgg, gw0, gw1 = _lq_unpack8_spec(Val(KG), Wg32, og + sb * bsb_g, lane, g2, g3, ks)
+                dbu, sgu, uw0, uw1 = _lq_unpack8_spec(Val(KU), Wu32, ou + sb * bsb_u, lane, g2, g3, ks)
+                off_c = sb * 256 + 8 * lane
+                g0, g1, g2v, g3v = _lq_grid_dec4(dbg, gw0, sgg & UInt32(0x0f))
+                u0, u1, u2, u3 = _lq_grid_dec4(dbu, uw0, sgu & UInt32(0x0f))
                 p1 = x1b + off_c
                 y0 = XT[p1]; y1 = XT[p1+1]; y2 = XT[p1+2]; y3 = XT[p1+3]
                 ag1 += g0 * y0 + g1 * y1 + g2v * y2 + g3v * y3
@@ -1563,9 +1750,38 @@ end
                 z0 = XT[p2]; z1 = XT[p2+1]; z2 = XT[p2+2]; z3 = XT[p2+3]
                 ag2 += g0 * z0 + g1 * z1 + g2v * z2 + g3v * z3
                 au2 += u0 * z0 + u1 * z1 + u2 * z2 + u3 * z3
-                c += sgs
+
+                g4, g5, g6, g7 = _lq_grid_dec4(dbg, gw1, (sgg >> 4) & UInt32(0x0f))
+                u4, u5, u6, u7 = _lq_grid_dec4(dbu, uw1, (sgu >> 4) & UInt32(0x0f))
+                y4 = XT[p1+4]; y5 = XT[p1+5]; y6 = XT[p1+6]; y7 = XT[p1+7]
+                ag1 += g4 * y4 + g5 * y5 + g6 * y6 + g7 * y7
+                au1 += u4 * y4 + u5 * y5 + u6 * y6 + u7 * y7
+                z4 = XT[p2+4]; z5 = XT[p2+5]; z6 = XT[p2+6]; z7 = XT[p2+7]
+                ag2 += g4 * z4 + g5 * z5 + g6 * z6 + g7 * z7
+                au2 += u4 * z4 + u5 * z5 + u6 * z6 + u7 * z7
+                sb += 1
             end
-            sb += 1
+        else
+            while sb < nsb
+                bg_sb = og + sb * bsb_g
+                bu_sb = ou + sb * bsb_u
+                c = lane
+                while c < 64
+                    g0, g1, g2v, g3v = _lq_dec4_spec(Val(KG), Wg32, bg_sb, c, kv, g2, g3, ks)
+                    u0, u1, u2, u3 = _lq_dec4_spec(Val(KU), Wu32, bu_sb, c, kv, g2, g3, ks)
+                    off_c = sb * 256 + 4 * c
+                    p1 = x1b + off_c
+                    y0 = XT[p1]; y1 = XT[p1+1]; y2 = XT[p1+2]; y3 = XT[p1+3]
+                    ag1 += g0 * y0 + g1 * y1 + g2v * y2 + g3v * y3
+                    au1 += u0 * y0 + u1 * y1 + u2 * y2 + u3 * y3
+                    p2 = x2b + off_c
+                    z0 = XT[p2]; z1 = XT[p2+1]; z2 = XT[p2+2]; z3 = XT[p2+3]
+                    ag2 += g0 * z0 + g1 * z1 + g2v * z2 + g3v * z3
+                    au2 += u0 * z0 + u1 * z1 + u2 * z2 + u3 * z3
+                    c += sgs
+                end
+                sb += 1
+            end
         end
         rg1 = Lava.subgroup_add(ag1); ru1 = Lava.subgroup_add(au1)
         rg2 = Lava.subgroup_add(ag2); ru2 = Lava.subgroup_add(au2)
@@ -1584,12 +1800,14 @@ end
                 xb0 = (t0 - 1) * ne0 + 1
                 sb = 0
                 while sb < nsb
+                    bg_sb = og + sb * bsb_g
+                    bu_sb = ou + sb * bsb_u
                     c = lane
                     while c < 64
-                        g0, g1, g2v, g3v = _lhot_iq4xs_dec4(Wg, og + sb * 136, c, kv)
-                        u0, u1, u2, u3 = _lhot_iq4xs_dec4(Wu, ou + sb * 136, c, kv)
                         xb = xb0 + sb * 256 + 4 * c
+                        g0, g1, g2v, g3v = _lq_dec4_spec(Val(KG), Wg32, bg_sb, c, kv, g2, g3, ks)
                         accg = _lhot_gu4_iq4xs_fma(accg, g0, g1, g2v, g3v, XT, xb, ne0, cmask)
+                        u0, u1, u2, u3 = _lq_dec4_spec(Val(KU), Wu32, bu_sb, c, kv, g2, g3, ks)
                         accu = _lhot_gu4_iq4xs_fma(accu, u0, u1, u2, u3, XT, xb, ne0, cmask)
                         c += sgs
                     end
@@ -1602,10 +1820,11 @@ end
     end
 end
 
-# 4-way superblock-coalesced warp-per-row down projection for IQ4_XS (ff % 256 == 0) with Split-U.
-@kernel cpu=false function _lhot_win_dn_iq4xs4_warp_k!(
-    Y, Wd, A, plan, kv, ff::Int, h::Int, bpe::Int, rb::Int, nu::Int, T::Int, ::Val{TB}, ::Val{KU}
-) where {TB,KU}
+# Unified 32-bit word-coalesced warp-per-row down projection for IQ4_XS/IQ3_S/IQ2_S/IQ3_XXS with Split-U.
+@kernel cpu=false function _lhot_win_dn_dec4_warp_k!(
+    Y, Wd32, A, plan, kv, g2, g3, ks, ff::Int, h::Int, bpe::Int, rb::Int, nu::Int, T::Int,
+    ::Val{TB}, ::Val{KU}, ::Val{KD}, ::Val{U8},
+) where {TB,KU,KD,U8}
     tl = @index(Local, Linear)
     g = @index(Group, Linear)
     sgs = Int(Lava.subgroup_size())
@@ -1618,6 +1837,7 @@ end
     u0 = KU == 1 ? 1 : (div(ku * nu, KU) + 1)
     u1 = KU == 1 ? nu : div((ku + 1) * nu, KU)
     cshift = UInt32((1 << TB) - 1)
+    bsb = _lq_dec4_bsb(Val(KD))
     nsb = ff >> 8
     t0 = 1
     while t0 <= T
@@ -1631,14 +1851,27 @@ end
             p_acc = _lq_tzero(Val(TB))
             abase = (uid - 1) * T * ff + (t0 - 1) * ff + 1
             sb = 0
-            while sb < nsb
-                c = lane
-                while c < 64
-                    w0, w1, w2, w3 = _lhot_iq4xs_dec4(Wd, off + sb * 136, c, kv)
-                    p_acc = _lhot_dn4_iq4xs_fma(p_acc, w0, w1, w2, w3, A, abase + sb * 256 + 4 * c, ff, cmask)
-                    c += sgs
+            if U8
+                while sb < nsb
+                    dbd, sgd, dw0, dw1 = _lq_unpack8_spec(Val(KD), Wd32, off + sb * bsb, lane, g2, g3, ks)
+                    ab = abase + sb * 256 + 8 * lane
+                    w0, w1, w2, w3 = _lq_grid_dec4(dbd, dw0, sgd & UInt32(0x0f))
+                    p_acc = _lhot_dn4_iq4xs_fma(p_acc, w0, w1, w2, w3, A, ab, ff, cmask)
+                    w4, w5, w6, w7 = _lq_grid_dec4(dbd, dw1, (sgd >> 4) & UInt32(0x0f))
+                    p_acc = _lhot_dn4_iq4xs_fma(p_acc, w4, w5, w6, w7, A, ab + 4, ff, cmask)
+                    sb += 1
                 end
-                sb += 1
+            else
+                while sb < nsb
+                    bd_sb = off + sb * bsb
+                    c = lane
+                    while c < 64
+                        w0, w1, w2, w3 = _lq_dec4_spec(Val(KD), Wd32, bd_sb, c, kv, g2, g3, ks)
+                        p_acc = _lhot_dn4_iq4xs_fma(p_acc, w0, w1, w2, w3, A, abase + sb * 256 + 4 * c, ff, cmask)
+                        c += sgs
+                    end
+                    sb += 1
+                end
             end
             wbase = 2 * nu + (uid - 1) * T + t0 - 1
             accs = _lhot_dn_wadd(accs, p_acc, plan, wbase, cmask)
@@ -1827,7 +2060,8 @@ function _lhot_launch_win_raw!(
     dst_gpu, xt, pg_data, pu_data, pd_data,
     ggml_g::Int32, ggml_u::Int32, ggml_d::Int32,
     h::Int, ff::Int, bpe_g::Int, bpe_u::Int, bpe_d::Int,
-    plan_dev, nu::Int, T::Int,
+    plan_dev, nu::Int, T::Int;
+    pg_u32=nothing, pu_u32=nothing, pd_u32=nothing,
 )
     tb = _lq_tables()
     be = Lava.KernelAbstractions.get_backend(xt)
@@ -1836,12 +2070,19 @@ function _lhot_launch_win_raw!(
     kd = _lq_expert_kind(ggml_d)
     A = _lq_scratch(Float32, :lhot_win_a, (cld(nu, 16) * 16 * T * ff,))
     rb_g, rb_u, rb_d = bpe_g ÷ ff, bpe_u ÷ ff, bpe_d ÷ h
-    rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+    sgs = Int(Lava.device_subgroup_size())
+    rpw = _LQ8_LANES ÷ sgs
     vkg, vku, vkd = _lq_spec_val(kg), _lq_spec_val(ku), _lq_spec_val(kd)
-    vcb = Val(8)
-    if kg == _LQ_KIND_IQ4_XS && ku == _LQ_KIND_IQ4_XS && h % 256 == 0
-        _lhot_win_gu_iq4xs4_warp_k!(be)(
-            A, pg_data, pu_data, xt, plan_dev, tb.kv, h, ff, bpe_g, bpe_u, rb_g, rb_u, nu, T, vcb;
+    # Keep nact=1,2 and nact>=3 on uniform dec4 order (faster on IQ3_XXS/nact=2 and zero W(3) vs W(8) associativity drift).
+    vgu_u8 = Val(false)
+    vdn_u8 = Val(false)
+    vcb = Val(4)
+    if pg_u32 !== nothing && pu_u32 !== nothing &&
+       _lq_dec4_eligible(kg) && _lq_dec4_eligible(ku) &&
+       (h & 255) == 0 && (rb_g & 1) == 0 && (rb_u & 1) == 0
+        _lhot_win_gu_dec4_warp_k!(be)(
+            A, pg_u32, pu_u32, xt, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
+            h, ff, bpe_g, bpe_u, rb_g, rb_u, nu, T, vcb, vkg, vku, vgu_u8;
             ndrange=_LQ8_LANES * cld(ff * nu, rpw), workgroupsize=(_LQ8_LANES,),
         )
     else
@@ -1855,9 +2096,10 @@ function _lhot_launch_win_raw!(
     nku = T == 1 ? 1 : 4
     vku_split = nku == 4 ? Val(4) : Val(1)
     dn_dst = nku > 1 ? _lq_scratch(Float32, :lhot_dn_sk, (h * nku * T,)) : dst_gpu
-    if kd == _LQ_KIND_IQ4_XS && ff % 256 == 0
-        _lhot_win_dn_iq4xs4_warp_k!(be)(
-            dn_dst, pd_data, A, plan_dev, tb.kv, ff, h, bpe_d, rb_d, nu, T, vt, vku_split;
+    if pd_u32 !== nothing && T <= 8 && _lq_dec4_eligible(kd) && (ff & 255) == 0 && (rb_d & 1) == 0
+        _lhot_win_dn_dec4_warp_k!(be)(
+            dn_dst, pd_u32, A, plan_dev, tb.kv, tb.g2, tb.g3, tb.ks,
+            ff, h, bpe_d, rb_d, nu, T, vt, vku_split, vkd, vdn_u8;
             ndrange=_LQ8_LANES * cld(h * nku, rpw), workgroupsize=(_LQ8_LANES,),
         )
     else
@@ -1882,7 +2124,8 @@ function _lhot_launch_win!(hits_gpu, xt, hot::_LavaHotLayer, plan_dev, nu::Int, 
         hits_gpu, xt, pg.data, pu.data, pd.data,
         pg.ggml_type, pu.ggml_type, pd.ggml_type,
         pg.ne0, pg.ne1, pg.bytes_per_expert, pu.bytes_per_expert, pd.bytes_per_expert,
-        plan_dev, nu, T,
+        plan_dev, nu, T;
+        pg_u32=hot.pg_u32, pu_u32=hot.pu_u32, pd_u32=hot.pd_u32,
     )
 end
 
@@ -2122,7 +2365,10 @@ function _lhot_moe_window!(
             _lhot_launch_win_raw!(
                 dst_chunk, xt_dev, slab.pg, slab.pu, slab.pd,
                 Int32(gate.ggml_type), Int32(up.ggml_type), Int32(down.ggml_type),
-                h, gate.ne1, bg, bu, bd, slab.plan_bar, chunk, T,
+                h, gate.ne1, bg, bu, bd, slab.plan_bar, chunk, T;
+                pg_u32=(bg & 1) == 0 ? slab.pg_u32 : nothing,
+                pu_u32=(bu & 1) == 0 ? slab.pu_u32 : nothing,
+                pd_u32=(bd & 1) == 0 ? slab.pd_u32 : nothing,
             )
             if c0 > 1
                 _lhot_add_inplace_kernel!(be_g)(miss_gpu, dst_chunk, T * h; ndrange=T * h, workgroupsize=(256,))
