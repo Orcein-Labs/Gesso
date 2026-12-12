@@ -1454,6 +1454,24 @@ function _q4x_dev_hc_combine(cfg::Gesso.Inference.Qwen4expConfig, res, out, inj,
     return _q4x_dev_hc_combine!(Lava.LavaArray{Float32}(undef, T, NE * HC), cfg, res, out, inj, fc)
 end
 
+# T == 1 fused conv + in-place history shift per independent column c.
+@kernel cpu=false function _q4x_conv_t1_kernel!(y, hist, x, w, H::Int, k::Int, dil::Int, C::Int)
+    c = @index(Global, Linear)
+    c <= C || return
+    xv = x[1, c]
+    acc = 0.0f0
+    for p in 0:(k-1)
+        j = H + 1 - (k - 1 - p) * dil
+        hv = hist[min(max(j, 1), H), c]
+        acc += w[p+1+k*(c-1)] * (j <= H ? hv : xv)
+    end
+    y[1, c] = acc
+    for r in 1:(H-1)
+        hist[r, c] = hist[r+1, c]
+    end
+    hist[H, c] = xv
+end
+
 # Returns (y (T, C), newh (H, C)); hist is read, never written.
 function _q4x_dev_conv(hist, x, w, k::Int, dil::Int; y=nothing, newh=nothing)
     H = size(hist, 1)
@@ -1467,19 +1485,21 @@ function _q4x_dev_conv(hist, x, w, k::Int, dil::Int; y=nothing, newh=nothing)
 end
 
 # Returns (gate (T, HC), gated (T, HC*NE)).
-function _q4x_dev_ple_gate(key, qry, val, NE::Int, HC::Int)
+function _q4x_dev_ple_gate(key, qry, val, NE::Int, HC::Int;
+                           dm::Union{Nothing,LavaQwen4exp}=nothing, own::Bool=false)
     T = size(qry, 1)
-    gate = Lava.LavaArray{Float32}(undef, T, HC)
-    gated = Lava.LavaArray{Float32}(undef, T, HC * NE)
+    gate = (own && dm !== nothing) ? _q4x_buf(dm, :ple_gate, (T, HC), true) : Lava.LavaArray{Float32}(undef, T, HC)
+    gated = (own && dm !== nothing) ? _q4x_buf(dm, :ple_gated, (T, HC * NE), true) : Lava.LavaArray{Float32}(undef, T, HC * NE)
     _q4x_run!(_q4x_ple_gate_kernel!, gated, T * HC, gate, gated, key, qry, val, T, NE, HC)
     return gate, gated
 end
 
 # Returns (sp (T, nv), g (T, nv)).
-function _q4x_dev_gdn_gate(alpha, dt, A)
+function _q4x_dev_gdn_gate(alpha, dt, A;
+                           dm::Union{Nothing,LavaQwen4exp}=nothing, own::Bool=false)
     T, nv = size(alpha)
-    sp = Lava.LavaArray{Float32}(undef, T, nv)
-    g = Lava.LavaArray{Float32}(undef, T, nv)
+    sp = (own && dm !== nothing) ? _q4x_buf(dm, :gdn_sp, (T, nv), true) : Lava.LavaArray{Float32}(undef, T, nv)
+    g = (own && dm !== nothing) ? _q4x_buf(dm, :gdn_g, (T, nv), true) : Lava.LavaArray{Float32}(undef, T, nv)
     _q4x_run!(_q4x_gdn_gate_kernel!, alpha, T * nv, sp, g, alpha, dt, A, T)
     return sp, g
 end
@@ -1535,7 +1555,8 @@ end
 # --- blocks -----------------------------------------------------------------
 
 function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res, taps, fc::Int;
-                      gdn_replay::Union{Nothing, Q4XDeviceReplay}=nothing)
+                      gdn_replay::Union{Nothing, Q4XDeviceReplay}=nothing,
+                      keep_out::Bool=true, out_tag::Symbol=:ple_out_a)
     cfg = dm.cpu.cfg
     NE, HC = cfg.n_embd, cfg.n_hc
     p = "blk.$il."
@@ -1547,7 +1568,7 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     val = _q4x_dmm(dm, emb, p * "ple_value.weight", :ple_val, own)
     qry = _q4x_dev_group_rms!(_q4x_buf(dm, :ple_qry, (T, HC * NE), own), res, NE,
                               _q4x_dev_f32(dm, p * "ple_norm_query.weight"), cfg.eps)
-    gate, gated = _q4x_dev_ple_gate(key, qry, val, NE, HC)
+    gate, gated = _q4x_dev_ple_gate(key, qry, val, NE, HC; dm, own)
     direct_rep = gdn_replay !== nothing && T == gdn_replay.T_max
     nrm_dst = direct_rep ? _q4x_replay_buf2!(gdn_replay.ple_nrm, il, T, HC * NE) : _q4x_buf(dm, :ple_nrm, (T, HC * NE), own)
     nrm = _q4x_dev_group_rms!(nrm_dst, gated, NE,
@@ -1562,19 +1583,21 @@ function _q4x_dev_ple(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, emb, res
     old_hist = get(st.ple_conv, il, nothing)
     hist = old_hist === nothing ? (st.ple_conv[il] = Lava.LavaArray{Float32}(zeros(Float32, H, HC * NE))) : old_hist
     conv_raw = _q4x_buf(dm, :ple_conv, (T, HC * NE), own)
-    newh_tmp = _q4x_buf(dm, :ple_hist_tmp, (H, HC * NE), own)
-    _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil; y=conv_raw, newh=newh_tmp)
-    copyto!(hist, 1, newh_tmp, 1, H * HC * NE)
-    out = Lava.LavaArray{Float32}(undef, T, HC * NE)
+    if own && T == 1 && H >= (k - 1) * dil
+        _q4x_run!(_q4x_conv_t1_kernel!, conv_raw, HC * NE,
+                  conv_raw, hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), H, k, dil)
+    else
+        newh_tmp = _q4x_buf(dm, :ple_hist_tmp, (H, HC * NE), own)
+        _q4x_dev_conv(hist, nrm, _q4x_dev_f32(dm, p * "ple_conv1d.weight"), k, dil; y=conv_raw, newh=newh_tmp)
+        copyto!(hist, 1, newh_tmp, 1, H * HC * NE)
+    end
+    out = (own && !keep_out) ? _q4x_buf(dm, out_tag, (T, HC * NE), true) : Lava.LavaArray{Float32}(undef, T, HC * NE)
     conv_tap = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, HC * NE) : conv_raw
     _q4x_run!(_q4x_ple_out_kernel!, out, length(out), out, conv_tap, res, gated, conv_raw, taps !== nothing)
     if taps !== nothing
         _q4x_dtap!(taps, "ple_gate-$il", gate)
         _q4x_dtap!(taps, "ple_gated_value-$il", gated)
         _q4x_dtap!(taps, "ple_conv_out-$il", conv_tap)
-    elseif own
-        Lava.unsafe_free!(gate)
-        Lava.unsafe_free!(gated)
     end
     return out
 end
@@ -1619,7 +1642,7 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
         beta = _q4x_dmm(dm, x, p * "ssm_beta.weight", :gdn_beta, own; xt)
         beta .= 1.0f0 ./ (1.0f0 .+ exp.(-beta))
         alpha = _q4x_dmm(dm, x, p * "ssm_alpha.weight", :gdn_alpha, own; xt)
-        sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"))
+        sp, g = _q4x_dev_gdn_gate(alpha, _q4x_dev_f32(dm, p * "ssm_dt.bias"), _q4x_dev_f32(dm, p * "ssm_a"); dm, own)
         if direct_rep
             dst_b = _q4x_replay_buf2!(gdn_replay.beta, il, T, nv)
             dst_g = _q4x_replay_buf2!(gdn_replay.g, il, T, nv)
@@ -1632,9 +1655,14 @@ function _q4x_dev_gdn(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, taps,
     old_hist = get(st.conv, il, nothing)
     hist = old_hist === nothing ? (st.conv[il] = Lava.LavaArray{Float32}(zeros(Float32, k - 1, C))) : old_hist
     craw = _q4x_buf(dm, :gdn_craw, (T, C), own)
-    newh_tmp = _q4x_buf(dm, :gdn_hist_tmp, (k - 1, C), own)
-    _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw, newh=newh_tmp)
-    copyto!(hist, 1, newh_tmp, 1, (k - 1) * C)
+    if own && T == 1 && (k - 1) > 0
+        _q4x_run!(_q4x_conv_t1_kernel!, craw, C,
+                  craw, hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k - 1, k, 1)
+    else
+        newh_tmp = _q4x_buf(dm, :gdn_hist_tmp, (k - 1, C), own)
+        _q4x_dev_conv(hist, qkv, _q4x_dev_f32(dm, p * "ssm_conv1d.weight"), k, 1; y=craw, newh=newh_tmp)
+        copyto!(hist, 1, newh_tmp, 1, (k - 1) * C)
+    end
     c = taps !== nothing ? Lava.LavaArray{Float32}(undef, T, C) : craw
     qd = direct_rep ? _q4x_replay_buf3!(gdn_replay.qd, il, T, nk, dk) : _q4x_buf(dm, :gdn_qd, (T, nk, dk), own)
     kd = direct_rep ? _q4x_replay_buf3!(gdn_replay.kd, il, T, nk, dk) : _q4x_buf(dm, :gdn_kd, (T, nk, dk), own)
@@ -1767,7 +1795,7 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     has_hits = false
     has_miss = false
     if use_hot
-        rt_w = T >= 2 ? _q4x_dev_router(dm, p * "ffn_gate_inp.weight") : nothing
+        rt_w = _q4x_dev_router(dm, p * "ffn_gate_inp.weight")
         if rt_w !== nothing
             route_host = _q4x_gpu_route!(dm, rt_w, xt, T, NE, ge.n_exp, cfg.n_used)
             pre_route(live_v, ex_v, wt_v, nu_k) = begin
@@ -1868,11 +1896,33 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
               "the sparse-attention indexer is not implemented")
     end
     e = Gesso.Inference._q4x_rows(Gesso.Inference._q4x_w(dm.cpu, "token_embd.weight"), toks)
-    res = Lava.LavaArray{Float32}(repeat(e, 1, cfg.n_hc))
-    pemb = isempty(cfg.ple_layers) ? nothing :
-        Lava.LavaArray{Float32}(Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks))
-    fc_hc = fc == 3 || fc == 4 ? fc : 0
     own = taps === nothing
+    last_ple = -1
+    for il in 0:(n_layers-1)
+        il in cfg.ple_layers && (last_ple = il)
+    end
+    res_host = repeat(e, 1, cfg.n_hc)
+    res = if own && last_ple >= 0
+        rb = _q4x_buf(dm, :q4x_res_init, size(res_host), true)
+        GC.@preserve res_host Lava.copy_buffer!(:upload, rb.buf[], Ptr{UInt8}(pointer(res_host)), sizeof(res_host); offset=rb.offset)
+        rb
+    else
+        Lava.LavaArray{Float32}(res_host)
+    end
+    pemb = if isempty(cfg.ple_layers)
+        nothing
+    else
+        pemb_host = Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks)
+        if own
+            pb = _q4x_buf(dm, :q4x_pemb, size(pemb_host), true)
+            GC.@preserve pemb_host Lava.copy_buffer!(:upload, pb.buf[], Ptr{UInt8}(pointer(pemb_host)), sizeof(pemb_host); offset=pb.offset)
+            pb
+        else
+            Lava.LavaArray{Float32}(pemb_host)
+        end
+    end
+    fc_hc = fc == 3 || fc == 4 ? fc : 0
+    ple_toggle = false
     tap_dev = (tap_layers !== nothing && !isempty(tap_layers)) ?
         (tap_dev_out !== nothing ? _q4x_buf(dm, :q4x_tap_dev, (T, length(tap_layers) * cfg.n_embd), own) :
                                    Lava.LavaArray{Float32}(undef, T, length(tap_layers) * cfg.n_embd)) : nothing
@@ -1885,9 +1935,10 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
             end
         end
         if il in cfg.ple_layers
-            old_res = res
-            res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc; gdn_replay)
-            own && Lava.unsafe_free!(old_res)
+            ple_toggle = !ple_toggle
+            out_tag = ple_toggle ? :ple_out_a : :ple_out_b
+            res = _q4x_dev_ple(dm, st, il, pemb, res, taps, fc;
+                               gdn_replay, keep_out=(il == last_ple), out_tag)
         end
         cur, inj = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_attn"; own=own)
         _q4x_dtap!(taps, "hc_mixed-$il", cur)
@@ -1902,7 +1953,6 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
             _q4x_dev_hc_combine(cfg, res, cur, inj, fc_hc)
         _q4x_dtap!(taps, "l_last-$il", res)
     end
-    own && pemb !== nothing && Lava.unsafe_free!(pemb)
     if tap_dev !== nothing
         tap_out !== nothing && (tap_out[] = Array(tap_dev))
         if tap_dev_out !== nothing

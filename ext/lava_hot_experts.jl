@@ -975,6 +975,7 @@ mutable struct _LhotMissSlab
     plan_cap::Int
     staging_vk::Lava.VkManagedBuffer
     stage_cap::Int
+    pg_in_flight::Bool
 end
 const _LHOT_MISS_SLAB = Ref{Union{Nothing,_LhotMissSlab}}(nothing)
 
@@ -1027,7 +1028,7 @@ function _lhot_miss_slab(gate, up, down, need_plan::Int)
     slab = _LhotMissSlab(
         pg, pu, pd,
         _lhot_u32_view(pg), _lhot_u32_view(pu), _lhot_u32_view(pd),
-        max_bg, max_bu, max_bd, plan_bar, plan_cap, staging_vk, stage_cap,
+        max_bg, max_bu, max_bd, plan_bar, plan_cap, staging_vk, stage_cap, false,
     )
     _LHOT_MISS_SLAB[] = slab
     return slab
@@ -2259,7 +2260,7 @@ function _lhot_moe_window!(
     win_hr = Float32(nh_picks) / Float32(max(1, nh_picks + nm_picks))
     hot.ema_hit = w == 1 ? win_hr : (0.85f0 * hot.ema_hit + 0.15f0 * win_hr)
 
-    use_gpu_miss = nm_picks > 0 && _lhot_eligible(gate, up, down)
+    use_gpu_miss = nm_picks > 0 && T >= env_tune(:lava_gpu_miss_min_t, 1) && _lhot_eligible(gate, up, down)
 
     # Download xh ONLY when CPU fallback misses run (GPU miss keeps x on device).
     xh_m = (nm_picks > 0 && !use_gpu_miss && xh === nothing) ? Array(x) : xh
@@ -2314,6 +2315,7 @@ function _lhot_moe_window!(
         bg, bu, bd = gate.bytes_per_expert, up.bytes_per_expert, down.bytes_per_expert
         be_g = KA.get_backend(x)
         bq = (slab.pg.buf[].ctx::Lava.VkContext).default_bq
+        isempty(bq.in_flight) && bq.active_batch === nothing && (slab.pg_in_flight = false)
         stage = _LHOT_STAGE[]
         need_stage = min(mu, _LHOT_MISS_SLOTS) * (bg + bu + bd)
         length(stage) < need_stage && resize!(stage, need_stage)
@@ -2343,7 +2345,10 @@ function _lhot_moe_window!(
             end
             plan_len = chunk * (2 + T)
             tot_bytes = chunk * (bg + bu + bd)
-            (bq.active_batch !== nothing || !isempty(bq.in_flight)) && Lava.flush!(bq, bq.device)
+            if (c0 > 1 || slab.pg_in_flight) && (bq.active_batch !== nothing || !isempty(bq.in_flight))
+                Lava.flush!(bq, bq.device)
+                slab.pg_in_flight = false
+            end
             GC.@preserve ws begin
                 if slab.plan_bar.buf[].mapped_ptr != Ptr{UInt8}(0)
                     unsafe_copyto!(Ptr{UInt8}(slab.plan_bar.buf[].mapped_ptr + slab.plan_bar.offset),
@@ -2370,6 +2375,7 @@ function _lhot_moe_window!(
                 pu_u32=(bu & 1) == 0 ? slab.pu_u32 : nothing,
                 pd_u32=(bd & 1) == 0 ? slab.pd_u32 : nothing,
             )
+            slab.pg_in_flight = true
             if c0 > 1
                 _lhot_add_inplace_kernel!(be_g)(miss_gpu, dst_chunk, T * h; ndrange=T * h, workgroupsize=(256,))
             end
