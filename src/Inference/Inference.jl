@@ -3501,6 +3501,7 @@ include("verify_window.jl")        # speculative verify window: layer-major rows
 include("shortlist_head.jl")       # zero-alloc Int8 shortlist lm_head for drafters
 include("mtp_draft.jl")           # MTP (nextn) draft head over the target's hidden rows
 include("dflash_draft.jl")        # DFlash2 block drafter over the target's tapped residual rows
+include("ncmq4_draft.jl")         # NCMQ4-S1 dense tied-loop drafter + ShortlistHead over taps
 include("tokenizer_protocol.jl")   # Pass C: the tokenizer PROTOCOL
 include("gguf_tokenizer.jl")       # GGUF tokenizer section: qwen35 BPE, streaming decode
 include("chat_template.jl")         # Qwen3.5 XML chat template renderer (no Jinja)
