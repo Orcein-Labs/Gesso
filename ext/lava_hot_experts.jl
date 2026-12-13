@@ -232,6 +232,70 @@ function _lhot_layer!(gate, up, down, nlayers::Int)
     return hot
 end
 
+@inline _lhot_is_full(hot::_LavaHotLayer)::Bool = hot.live && hot.nslots == hot.gate.n_exp
+
+# Allocate and upload ALL experts (1..n_exp) with identity slot mapping (`slot_of[e] == e`)
+# for static `-ncmoe`-style GPU-resident MoE layers (zero misses, zero miss-slab DMA).
+function _lhot_layer_full!(gate, up, down)
+    hot = get(_LHOT, gate, nothing)
+    if hot === nothing
+        hot = _lhot_state(gate, up, down)
+        _LHOT[gate] = hot
+    end
+    _lhot_is_full(hot) && return hot
+    bpe = gate.bytes_per_expert + up.bytes_per_expert + down.bytes_per_expert
+    if hot.live
+        for p in (hot.pg, hot.pu, hot.pd)
+            p === nothing || Lava.unsafe_free!(p.data)
+        end
+        hot.pg = hot.pu = hot.pd = nothing
+        hot.pg_u32 = hot.pu_u32 = hot.pd_u32 = nothing
+        _LHOT_LEFT[] += Int64(hot.nslots) * bpe
+        hot.nslots = 0
+        hot.live = false
+    end
+    _lhot_budget_init!()
+    nexp = gate.n_exp
+    need = Int64(nexp) * bpe
+    max_bank = Int64(nexp) * max(gate.bytes_per_expert, up.bytes_per_expert, down.bytes_per_expert)
+    if !_lhot_eligible(gate, up, down) || need > _LHOT_LEFT[] || max_bank > Int64(typemax(Int32))
+        hot.nslots = 0
+        hot.live = true
+        return hot
+    end
+    pg = pu = pd = nothing
+    try
+        pg = _lhot_pool(gate, nexp)
+        pu = _lhot_pool(up, nexp)
+        pd = _lhot_pool(down, nexp)
+    catch err
+        @warn "lava hot experts: full-layer pool allocation failed, layer stays on host" layer=hot.id nexp exception=err
+        for p in (pg, pu, pd)
+            p === nothing || Lava.unsafe_free!(p.data)
+        end
+        hot.nslots = 0
+        hot.live = true
+        return hot
+    end
+    es = collect(1:nexp)
+    for (pool, bank) in ((pg, gate), (pu, up), (pd, down))
+        _lhot_upload_run!(pool, bank, es)
+    end
+    hot.nslots = nexp
+    hot.pg, hot.pu, hot.pd = pg, pu, pd
+    hot.pg_u32 = _lhot_u32_view(pg.data)
+    hot.pu_u32 = _lhot_u32_view(pu.data)
+    hot.pd_u32 = _lhot_u32_view(pd.data)
+    @inbounds for e in 1:nexp
+        hot.slot_of[e] = e
+    end
+    hot.expert_in = es
+    hot.free = Int[]
+    hot.live = true
+    _LHOT_LEFT[] -= need
+    return hot
+end
+
 function _lhot_u32_view(data::Lava.LavaArray{UInt8,1})
     (data.offset & 3) == 0 && (length(data) & 3) == 0 && length(data) >= 4 || return nothing
     return Lava.GPUArrays.derive(UInt32, data, (length(data) >> 2,), 0)

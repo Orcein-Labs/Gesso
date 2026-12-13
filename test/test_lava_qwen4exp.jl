@@ -684,4 +684,51 @@ else
             end
         end
     end
+
+    @testset "Unlock 1+2: GESSO_NCMOE static split + Lava.capture T=1 parity & submit/flush counters" begin
+        cfg = _lq4_inf.qwen4exp_config(_q4x_toy_kv())
+        m = _q4x_toy_model(cfg)
+        dm = _lq4_inf.qwen4exp_device(_lq4_lava, m)
+        cst = _lq4_inf.Qwen4expState(cfg)
+        dst = _lq4_inf.qwen4exp_device_state(dm)
+
+        # Prefill 3 tokens, then decode 4 T=1 tokens under GESSO_NCMOE + Lava.capture
+        old_ncmoe = get(ENV, "GESSO_NCMOE", nothing)
+        old_cap = get(ENV, "GESSO_Q4X_CAPTURE", nothing)
+        try
+            ENV["GESSO_NCMOE"] = "2"
+            ENV["GESSO_Q4X_CAPTURE"] = "1"
+            prefill = [5, 17, 2]
+            rc0 = _lq4_inf.qwen4exp_forward!(m, cst, prefill)
+            rd0 = _lq4_inf.qwen4exp_forward!(dm, dst, prefill)
+            _, rel0 = _lq4_err(rd0, rc0)
+            @test rel0 <= 1.0e-4
+
+            ctx = Lava.vk_context()
+            for (step, tok) in enumerate((1, 4, 30, 8))
+                sub0 = ctx.diag.submit_counter[]
+                fl0 = ctx.diag.flush_counter[]
+                dp0 = ctx.diag.total_dispatches[]
+                rc = _lq4_inf.qwen4exp_forward!(m, cst, [tok])
+                rd = _lq4_inf.qwen4exp_forward!(dm, dst, [tok])
+                lc = _lq4_inf.qwen4exp_logits(m, rc)
+                ld = _lq4_inf.qwen4exp_logits(dm, rd)
+                _, rel_r = _lq4_err(rd, rc)
+                _, rel_l = _lq4_err(reshape(ld, 1, :), reshape(lc, 1, :))
+                @test rel_r <= 1.0e-4
+                @test rel_l <= 1.0e-4
+                @test argmax(ld) == argmax(lc)
+                if step >= 2
+                    # Captured replay emits 0 layer dispatches (only 1 copy + logits!)
+                    @test dst.t1_cap isa _lq4_ext.Q4XT1Capture
+                    @test ctx.diag.flush_counter[] > fl0
+                    @test ctx.diag.submit_counter[] >= sub0
+                    @test (ctx.diag.total_dispatches[] - dp0) <= 16
+                end
+            end
+        finally
+            old_ncmoe === nothing ? delete!(ENV, "GESSO_NCMOE") : (ENV["GESSO_NCMOE"] = old_ncmoe)
+            old_cap === nothing ? delete!(ENV, "GESSO_Q4X_CAPTURE") : (ENV["GESSO_Q4X_CAPTURE"] = old_cap)
+        end
+    end
 end

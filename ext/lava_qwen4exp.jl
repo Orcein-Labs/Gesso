@@ -40,6 +40,7 @@ mutable struct LavaQwen4expState
     k::Dict{Int,Any}
     v::Dict{Int,Any}
     ple_conv::Dict{Int,Any}
+    t1_cap::Any
 end
 
 function Gesso.Inference.qwen4exp_device(::LavaBackend, m::Gesso.Inference.Qwen4expModel)
@@ -95,7 +96,7 @@ end
 
 function Gesso.Inference.qwen4exp_device_state(dm::LavaQwen4exp)
     return LavaQwen4expState(0, Gesso.Inference.Qwen4expState(dm.cpu.cfg),
-        Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}())
+        Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), nothing)
 end
 
 mutable struct Q4XDeviceReplay
@@ -344,7 +345,18 @@ function _q4x_route_bar(dm::LavaQwen4exp, need::Int)
     return entry::Tuple{Lava.LavaArray{UInt32,1},Vector{UInt32}}
 end
 
-function _q4x_gpu_route!(
+@kernel cpu=false function _q4x_route_to_plan_t1_kernel!(plan, route_out, n_used::Int)
+    k = @index(Global, Linear)
+    k <= n_used || return
+    live = route_out[1]
+    @inbounds begin
+        plan[k] = route_out[1 + k]
+        plan[n_used + k] = live
+        plan[2 * n_used + k] = route_out[1 + n_used + k]
+    end
+end
+
+function _q4x_gpu_route_device!(
     dm::LavaQwen4exp, rt_w::Lava.LavaArray{Float32,1}, xt_or_x::Lava.LavaArray{Float32,2},
     T::Int, ne0::Int, n_exp::Int, n_used::Int,
 )
@@ -375,6 +387,14 @@ function _q4x_gpu_route!(
         )
         t0 += step
     end
+    return bar_dev, bar_host, need
+end
+
+function _q4x_gpu_route!(
+    dm::LavaQwen4exp, rt_w::Lava.LavaArray{Float32,1}, xt_or_x::Lava.LavaArray{Float32,2},
+    T::Int, ne0::Int, n_exp::Int, n_used::Int,
+)
+    bar_dev, bar_host, need = _q4x_gpu_route_device!(dm, rt_w, xt_or_x, T, ne0, n_exp, n_used)
     GC.@preserve bar_host Lava.copy_buffer!(
         :download, bar_dev.buf[], Ptr{UInt8}(pointer(bar_host)), need * 4;
         offset=bar_dev.offset,
@@ -1140,6 +1160,100 @@ end
     d4 <= HD && (o[t, qb+d4] = o4 * invz)
 end
 
+# Control-buffer variants for Lava.capture/replay! at T=1 (read p0 = Int(ctrl[1])).
+@kernel cpu=false function _q4x_rope_ctrl_kernel!(x, freq, ctrl, nh::Int, hd::Int, half::Int, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    p0 = Int(ctrl[1])
+    hh = (i - 1) % nh
+    ii = (i - 1) ÷ nh
+    θ = Float32(p0) * freq[ii+1]
+    c = cos(θ)
+    s = sin(θ)
+    a = hh * hd + ii + 1
+    b = a + half
+    x1 = x[1, a]
+    x2 = x[1, b]
+    x[1, a] = x1 * c - x2 * s
+    x[1, b] = x1 * s + x2 * c
+end
+
+@kernel cpu=false function _q4x_kv_write_row_ctrl_kernel!(dst, src, ctrl, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    p0 = Int(ctrl[1])
+    dst[p0 + 1, i] = src[1, i]
+end
+
+@kernel cpu=false function _q4x_attn_sg_ctrl_kernel!(o, q, K, V, ctrl, scale::Float32, grp::Int, HD::Int)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    h = g - 1
+    kb = (h ÷ grp) * HD
+    qb = h * HD
+    lim = Int(ctrl[1]) + 1
+    part = @localmem Float32 (64,)
+    sgs = Lava.subgroup_size()
+    sgid = (tl - 1) ÷ sgs
+    nsg = 64 ÷ sgs
+    lane0 = Lava.subgroup_lane() == 0
+    d1 = tl
+    d2 = tl + 64
+    d3 = tl + 128
+    d4 = tl + 192
+    q1 = d1 <= HD ? q[1, qb+d1] : 0.0f0
+    q2 = d2 <= HD ? q[1, qb+d2] : 0.0f0
+    q3 = d3 <= HD ? q[1, qb+d3] : 0.0f0
+    q4 = d4 <= HD ? q[1, qb+d4] : 0.0f0
+    o1 = 0.0f0
+    o2 = 0.0f0
+    o3 = 0.0f0
+    o4 = 0.0f0
+    mx = -Inf32
+    z = 0.0f0
+    for u in 1:lim
+        k1 = d1 <= HD ? K[u, kb+d1] : 0.0f0
+        k2 = d2 <= HD ? K[u, kb+d2] : 0.0f0
+        k3 = d3 <= HD ? K[u, kb+d3] : 0.0f0
+        k4 = d4 <= HD ? K[u, kb+d4] : 0.0f0
+        red = Lava.subgroup_add(q1 * k1 + q2 * k2 + q3 * k3 + q4 * k4)
+        if lane0
+            part[sgid+1] = red
+        end
+        @synchronize
+        tot = 0.0f0
+        for i in 1:nsg
+            tot += part[i]
+        end
+        sc = tot * scale
+        new_mx = max(mx, sc)
+        alpha = u == 1 ? 0.0f0 : exp(mx - new_mx)
+        w = exp(sc - new_mx)
+        z = z * alpha + w
+        mx = new_mx
+        v1 = d1 <= HD ? V[u, kb+d1] : 0.0f0
+        v2 = d2 <= HD ? V[u, kb+d2] : 0.0f0
+        v3 = d3 <= HD ? V[u, kb+d3] : 0.0f0
+        v4 = d4 <= HD ? V[u, kb+d4] : 0.0f0
+        o1 = o1 * alpha + w * v1
+        o2 = o2 * alpha + w * v2
+        o3 = o3 * alpha + w * v3
+        o4 = o4 * alpha + w * v4
+        @synchronize
+    end
+    invz = 1.0f0 / z
+    d1 <= HD && (o[1, qb+d1] = o1 * invz)
+    d2 <= HD && (o[1, qb+d2] = o2 * invz)
+    d3 <= HD && (o[1, qb+d3] = o3 * invz)
+    d4 <= HD && (o[1, qb+d4] = o4 * invz)
+end
+
+@kernel cpu=false function _q4x_copy_f32_kernel!(dst, src, n::Int)
+    i = @index(Global, Linear)
+    i <= n || return
+    dst[i] = src[i]
+end
+
 # Causal GQA attention fallback for HD > 256.
 @kernel cpu=false function _q4x_attn_kernel!(o, q, K, V, scale::Float32, grp::Int, HD::Int, p0::Int, T::Int, n::Int)
     i = @index(Global, Linear)
@@ -1751,9 +1865,87 @@ end
 
 _q4x_lhot_enabled() = !env_disabled(:hot_experts) && env_tune(:lava_hot_experts, true)
 
-# Routed experts run via GPU hot-expert cache for T <= hot_max_t (with CPU
-# miss fallback overlapped with shared-expert execution); larger prefills or
-# ineligible layers overlap GPU shared expert with host MoE.
+function _q4x_ncmoe_setting(dm::LavaQwen4exp)::Int
+    raw = strip(get(ENV, "GESSO_NCMOE", ""))
+    isempty(raw) && return -1
+    n_layers = dm.cpu.cfg.n_layer
+    if lowercase(raw) == "auto"
+        # Compute how many full MoE layers fit cleanly in the hot-expert VRAM budget
+        _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
+        budget = _lhot_budget_bytes()
+        layer_bytes = Int64(0)
+        for il in 0:(n_layers - 1)
+            p = "blk.$il."
+            haskey(dm.cpu.index, p * "ffn_gate_exps.weight") || continue
+            g = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_gate_exps.weight")
+            u = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_up_exps.weight")
+            d = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_down_exps.weight")
+            if g isa Gesso.Inference.GgufQuantSlice && u isa Gesso.Inference.GgufQuantSlice && d isa Gesso.Inference.GgufQuantSlice
+                layer_bytes = Int64(g.n_exp) * (g.bytes_per_expert + u.bytes_per_expert + d.bytes_per_expert)
+                break
+            end
+        end
+        layer_bytes <= 0 && return n_layers
+        n_gpu = clamp(Int(div(budget, layer_bytes)), 0, n_layers)
+        return n_layers - n_gpu
+    end
+    v = tryparse(Int, raw)
+    v === nothing && return -1
+    return clamp(v, 0, n_layers)
+end
+
+function _q4x_fill_pre_route!(route_host::Vector{UInt32}, T::Int, live_v, ex_v, wt_v, nu_k::Int)::Bool
+    any_live = false
+    stride = 1 + 2 * nu_k
+    @inbounds for t in 1:T
+        base = (t - 1) * stride
+        lv = route_host[base+1] != UInt32(0)
+        live_v[t] = lv
+        any_live |= lv
+        if lv
+            for k in 1:nu_k
+                ex_v[k, t] = Int(route_host[base+1+k])
+                wt_v[k, t] = reinterpret(Float32, route_host[base+1+nu_k+k])
+            end
+        end
+    end
+    return any_live
+end
+
+function _q4x_run_cpu_moe!(
+    dm::LavaQwen4exp, moe_miss, x, router, ge, ue, de, n_used::Int,
+    T::Int, NE::Int, run_shexp,
+)
+    xh = _q4x_host_f32_buf(dm, :ffn_xh, (T, NE))
+    GC.@preserve xh Lava.copy_buffer!(
+        :download, x.buf[], Ptr{UInt8}(pointer(xh)), T * NE * 4;
+        offset=x.offset,
+    )
+    run_shexp()
+    Lava.submit!(KALava().dispatch_bq)
+    moe_h = _q4x_host_f32_buf(dm, :ffn_moe_h, (T, NE))
+    Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, n_used)
+    _lava_host_hold!()
+    GC.@preserve moe_h Lava.copy_buffer!(
+        :upload, moe_miss.buf[], Ptr{UInt8}(pointer(moe_h)), T * NE * 4;
+        offset=moe_miss.offset,
+    )
+    return nothing
+end
+
+function _q4x_host_f32_buf(dm::LavaQwen4exp, tag::Symbol, dims::Tuple{Int,Int})::Matrix{Float32}
+    key = (tag, dims)
+    a = get(dm.scratch, key, nothing)
+    if a === nothing
+        a = Matrix{Float32}(undef, dims...)
+        dm.scratch[key] = a
+    end
+    return a::Matrix{Float32}
+end
+
+# Routed experts run via static `-ncmoe` split when GESSO_NCMOE is set, or via
+# GPU hot-expert cache for T <= hot_max_t (with CPU miss fallback overlapped
+# with shared-expert execution).
 function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     cfg = dm.cpu.cfg
     m = dm.cpu
@@ -1791,59 +1983,85 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
     moe_hits = _q4x_buf(dm, :ffn_moe_hits, (T, NE), own)
     moe_miss = _q4x_buf(dm, :ffn_moe_miss, (T, NE), own)
     _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
-    use_hot = _q4x_lhot_enabled() && _lhot_wants_window_t(T, ge, ue, de, dm.hot_layers)
+    ncmoe = _q4x_ncmoe_setting(dm)
     has_hits = false
     has_miss = false
-    if use_hot
-        rt_w = _q4x_dev_router(dm, p * "ffn_gate_inp.weight")
-        if rt_w !== nothing
-            route_host = _q4x_gpu_route!(dm, rt_w, xt, T, NE, ge.n_exp, cfg.n_used)
-            pre_route(live_v, ex_v, wt_v, nu_k) = begin
-                any_live = false
-                stride = 1 + 2 * nu_k
-                @inbounds for t in 1:T
-                    base = (t - 1) * stride
-                    lv = route_host[base+1] != UInt32(0)
-                    live_v[t] = lv
-                    any_live |= lv
-                    if lv
-                        for k in 1:nu_k
-                            ex_v[k, t] = Int(route_host[base+1+k])
-                            wt_v[k, t] = reinterpret(Float32, route_host[base+1+nu_k+k])
-                        end
-                    end
+    if ncmoe >= 0
+        n_gpu = cfg.n_layer - ncmoe
+        if il < n_gpu && ge isa Gesso.Inference.GgufQuantSlice &&
+           ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice
+            hot = _lhot_layer_full!(ge, ue, de)
+            if _lhot_is_full(hot)
+                rt_w = _q4x_dev_router(dm, p * "ffn_gate_inp.weight")
+                if T == 1 && rt_w !== nothing
+                    # 100% GPU-resident MoE layer at T=1: zero D2H/H2D, zero flush, zero CPU work!
+                    run_shexp()
+                    route_dev, _, _ = _q4x_gpu_route_device!(dm, rt_w, xt, 1, NE, ge.n_exp, cfg.n_used)
+                    plan_dev = _lhot_win_plan_buf(max(1, 3 * cfg.n_used))
+                    _q4x_route_to_plan_t1_kernel!(KA.get_backend(x))(
+                        plan_dev, route_dev, cfg.n_used; ndrange=32, workgroupsize=(32,),
+                    )
+                    _lhot_launch_win!(moe_hits, xt, hot, plan_dev, cfg.n_used, 1)
+                    hot.picks += cfg.n_used
+                    hot.hits += cfg.n_used
+                    has_hits = true
+                    has_miss = false
+                elseif rt_w !== nothing && T <= _lhot_max_tokens()
+                    rh_nc = _q4x_gpu_route!(dm, rt_w, xt, T, NE, ge.n_exp, cfg.n_used)
+                    has_hits, has_miss = _lhot_moe_window!(
+                        moe_hits, moe_miss, x, nothing, router, ge, ue, de, cfg.n_used;
+                        overlap=run_shexp, xt=xt,
+                        pre_route=(lv, ex, wt, nk) -> _q4x_fill_pre_route!(rh_nc, T, lv, ex, wt, nk),
+                    )
+                else
+                    _q4x_run_cpu_moe!(dm, moe_miss, x, router, ge, ue, de, cfg.n_used, T, NE, run_shexp)
+                    has_miss = true
                 end
-                return any_live
+            else
+                _q4x_run_cpu_moe!(dm, moe_miss, x, router, ge, ue, de, cfg.n_used, T, NE, run_shexp)
+                has_miss = true
             end
-            has_hits, has_miss = _lhot_moe_window!(
-                moe_hits, moe_miss, x, nothing, router, ge, ue, de, cfg.n_used;
-                overlap=run_shexp, xt=xt, pre_route=pre_route,
-            )
         else
-            xh = Array(x)
-            has_hits, has_miss = _lhot_moe_window!(
-                moe_hits, moe_miss, x, xh, router, ge, ue, de, cfg.n_used;
-                overlap=run_shexp, xt=xt,
-            )
+            _q4x_run_cpu_moe!(dm, moe_miss, x, router, ge, ue, de, cfg.n_used, T, NE, run_shexp)
+            has_miss = true
         end
     else
-        xh = Array(x)
-        _q4x_lhot_enabled() && T > _lhot_max_tokens() && _lhot_suspend!()
-        run_shexp()
-        Lava.submit!(KALava().dispatch_bq)
-        moe_h = zeros(Float32, T, NE)
-        if T <= _lhot_max_tokens() && ge isa Gesso.Inference.GgufQuantSlice &&
-           ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice
-            Gesso.Inference._q4x_moe_f32!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+        use_hot = _q4x_lhot_enabled() && _lhot_wants_window_t(T, ge, ue, de, dm.hot_layers)
+        if use_hot
+            rt_w = _q4x_dev_router(dm, p * "ffn_gate_inp.weight")
+            if rt_w !== nothing
+                rh_dyn = _q4x_gpu_route!(dm, rt_w, xt, T, NE, ge.n_exp, cfg.n_used)
+                has_hits, has_miss = _lhot_moe_window!(
+                    moe_hits, moe_miss, x, nothing, router, ge, ue, de, cfg.n_used;
+                    overlap=run_shexp, xt=xt,
+                    pre_route=(lv, ex, wt, nk) -> _q4x_fill_pre_route!(rh_dyn, T, lv, ex, wt, nk),
+                )
+            else
+                xh = Array(x)
+                has_hits, has_miss = _lhot_moe_window!(
+                    moe_hits, moe_miss, x, xh, router, ge, ue, de, cfg.n_used;
+                    overlap=run_shexp, xt=xt,
+                )
+            end
         else
-            Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+            xh = Array(x)
+            _q4x_lhot_enabled() && T > _lhot_max_tokens() && _lhot_suspend!()
+            run_shexp()
+            Lava.submit!(KALava().dispatch_bq)
+            moe_h = zeros(Float32, T, NE)
+            if T <= _lhot_max_tokens() && ge isa Gesso.Inference.GgufQuantSlice &&
+               ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice
+                Gesso.Inference._q4x_moe_f32!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+            else
+                Gesso.Inference._q4x_moe!(moe_h, xh, router, ge, ue, de, cfg.n_used)
+            end
+            _lava_host_hold!()
+            GC.@preserve moe_h Lava.copy_buffer!(
+                :upload, moe_miss.buf[], Ptr{UInt8}(pointer(moe_h)), T * NE * 4;
+                offset=moe_miss.offset,
+            )
+            has_miss = true
         end
-        _lava_host_hold!()
-        GC.@preserve moe_h Lava.copy_buffer!(
-            :upload, moe_miss.buf[], Ptr{UInt8}(pointer(moe_h)), T * NE * 4;
-            offset=moe_miss.offset,
-        )
-        has_miss = true
     end
     shg = _q4x_buf(dm, :ffn_shg, (T, NE), own)
     out = _q4x_buf(dm, :blk_out, (T, NE), own)
@@ -1866,6 +2084,395 @@ function _q4x_dev_ffn(dm::LavaQwen4exp, il::Int, x, taps)
         _q4x_dtap!(taps, "ffn_out-$il", out)
     end
     return out
+end
+
+function _q4x_dev_attn_t1_ctrl(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int, x, ctrl_dev::Lava.LavaArray{Int32,1})
+    cfg = dm.cpu.cfg
+    p = "blk.$il."
+    NH, NKV, HD = cfg.n_head, cfg.n_head_kv, cfg.head_dim
+    qf = _q4x_dmm(dm, x, p * "attn_q.weight", :attn_qf, true; xt=x)
+    qraw = _q4x_buf(dm, :attn_qraw, (1, NH * HD), true)
+    gt = _q4x_buf(dm, :attn_gt, (1, NH * HD), true)
+    _q4x_run!(_q4x_qgate_split_kernel!, qraw, NH * HD, qraw, gt, qf, HD, 1)
+    q = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_q, (1, NH * HD), true), qraw, HD,
+                            _q4x_dev_f32(dm, p * "attn_q_norm.weight"), cfg.eps)
+    kraw = _q4x_dmm(dm, x, p * "attn_k.weight", :attn_kraw, true; xt=x)
+    k = _q4x_dev_group_rms!(_q4x_buf(dm, :attn_k, (1, NKV * HD), true), kraw, HD,
+                            _q4x_dev_f32(dm, p * "attn_k_norm.weight"), cfg.eps)
+    v = _q4x_dmm(dm, x, p * "attn_v.weight", :attn_v, true; xt=x)
+    half = cfg.n_rot ÷ 2
+    _q4x_run!(_q4x_rope_ctrl_kernel!, q, NH * half, q, dm.freq, ctrl_dev, NH, HD, half)
+    _q4x_run!(_q4x_rope_ctrl_kernel!, k, NKV * half, k, dm.freq, ctrl_dev, NKV, HD, half)
+    K = st.k[il]::Lava.LavaArray{Float32,2}
+    V = st.v[il]::Lava.LavaArray{Float32,2}
+    _q4x_run!(_q4x_kv_write_row_ctrl_kernel!, K, NKV * HD, K, k, ctrl_dev)
+    _q4x_run!(_q4x_kv_write_row_ctrl_kernel!, V, NKV * HD, V, v, ctrl_dev)
+    o = _q4x_buf(dm, :attn_o, (1, NH * HD), true)
+    scale = Float32(1 / sqrt(HD))
+    _q4x_attn_sg_ctrl_kernel!(KA.get_backend(o))(
+        o, q, K, V, ctrl_dev, scale, NH ÷ NKV, HD;
+        ndrange=64 * NH, workgroupsize=(64,),
+    )
+    og = _q4x_buf(dm, :attn_og, (1, NH * HD), true)
+    _q4x_run!(_q4x_attn_outgate_kernel!, og, length(og), og, o, gt)
+    return _q4x_dmm(dm, og, p * "attn_output.weight", :blk_out, true)
+end
+
+struct Q4XT1Capture{S}
+    n_layers::Int
+    ncmoe::Int
+    max_ctx::Int
+    ctrl_dev::Lava.LavaArray{Int32,1}
+    ctrl_ptr::Ptr{Int32}
+    res_in_dev::Lava.LavaArray{Float32,2}
+    res_in_ptr::Ptr{Float32}
+    pemb_in_dev::Union{Nothing,Lava.LavaArray{Float32,2}}
+    pemb_in_ptr::Ptr{Float32}
+    x_bar_dev::Lava.LavaArray{Float32,2}
+    x_bar_ptr::Ptr{Float32}
+    moe_bar_dev::Lava.LavaArray{Float32,2}
+    moe_bar_ptr::Ptr{Float32}
+    res_out_dev::Lava.LavaArray{Float32,2}
+    seg_gpu_prefix::S
+    cpu_layers::Vector{Int}
+    seg_shexp::Vector{S}
+    seg_post::Vector{S}
+    routers::Vector{Matrix{Float32}}
+    ge::Vector{Gesso.Inference.GgufQuantSlice}
+    ue::Vector{Gesso.Inference.GgufQuantSlice}
+    de::Vector{Gesso.Inference.GgufQuantSlice}
+end
+
+function _q4x_try_bar_buf(dm::LavaQwen4exp, tag::Symbol, ::Type{T}, dims::Tuple{Vararg{Int}}) where {T}
+    key = (tag, dims)
+    a = get(dm.scratch, key, nothing)
+    if a === nothing
+        a = try
+            Lava.LavaArray{T}(undef, dims...; unified=true)
+        catch err
+            err isa InterruptException && rethrow(err)
+            return nothing
+        end
+        dm.scratch[key] = a
+    end
+    return a::Lava.LavaArray{T,length(dims)}
+end
+
+function _q4x_emit_shexp_t1!(dm::LavaQwen4exp, il::Int, x::Lava.LavaArray{Float32,2})
+    p = "blk.$il."
+    NE = size(x, 2)
+    gs_w = _q4x_dev(dm, p * "ffn_gate_shexp.weight")
+    us_w = _q4x_dev(dm, p * "ffn_up_shexp.weight")
+    ds_w = _q4x_dev(dm, p * "ffn_down_shexp.weight")
+    sg_w = _q4x_dev_row(dm, p * "ffn_gate_inp_shexp.weight")
+    ff_sh = size(gs_w, 1)
+    gs = _q4x_buf(dm, :ffn_gs, (1, ff_sh), true)
+    us = _q4x_buf(dm, :ffn_us, (1, ff_sh), true)
+    act = _q4x_buf(dm, :ffn_act, (1, ff_sh), true)
+    sh = _q4x_buf(dm, :ffn_sh, (1, NE), true)
+    sg = _q4x_buf(dm, :ffn_sg, (1, 1), true)
+    _q4x_gemm!(gs, x, gs_w; xt=x)
+    _q4x_gemm!(us, x, us_w; xt=x)
+    _q4x_run!(_q4x_swiglu_kernel!, act, length(act), act, gs, us)
+    _q4x_gemm!(sh, act, ds_w)
+    rpw = _LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+    _q4x_row_dot_xt_kernel!(KA.get_backend(x))(
+        sg, x, sg_w, 1, NE;
+        ndrange=_LQ8_LANES * cld(1, rpw), workgroupsize=(_LQ8_LANES,),
+    )
+    return sh, sg
+end
+
+function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layers::Int, ncmoe::Int, pemb_cols::Int)
+    cfg = dm.cpu.cfg
+    cfg.head_dim <= 256 || return nothing
+    NE, HC = cfg.n_embd, cfg.n_hc
+    max_ctx = (cfg.qsa_top_k > 0 ? min(cfg.qsa_top_k, 2048) : 2048)
+    max_ctx = max(max_ctx, st.pos + 512)
+    if any(il -> cfg.attn_layer[il+1] && cfg.compress[il+1] > 0, 0:(n_layers-1)) && cfg.qsa_top_k > 0
+        max_ctx = cfg.qsa_top_k
+    end
+
+    # Ensure BAR-mapped control & I/O buffers exist
+    ctrl_dev = _q4x_try_bar_buf(dm, :t1_ctrl, Int32, (4,))
+    res_in_dev = _q4x_try_bar_buf(dm, :t1_res_in, Float32, (1, HC * NE))
+    pemb_in_dev = pemb_cols > 0 ? _q4x_try_bar_buf(dm, :t1_pemb_in, Float32, (1, pemb_cols)) : nothing
+    x_bar_dev = _q4x_try_bar_buf(dm, :t1_x_bar, Float32, (1, NE))
+    moe_bar_dev = _q4x_try_bar_buf(dm, :t1_moe_bar, Float32, (1, NE))
+    (ctrl_dev === nothing || res_in_dev === nothing || x_bar_dev === nothing || moe_bar_dev === nothing) && return nothing
+    pemb_cols > 0 && pemb_in_dev === nothing && return nothing
+    for b in (ctrl_dev, res_in_dev, x_bar_dev, moe_bar_dev)
+        b.buf[].mapped_ptr == Ptr{UInt8}(0) && return nothing
+    end
+    pemb_in_dev !== nothing && pemb_in_dev.buf[].mapped_ptr == Ptr{UInt8}(0) && return nothing
+
+    ctrl_ptr = Ptr{Int32}(ctrl_dev.buf[].mapped_ptr + ctrl_dev.offset)
+    res_in_ptr = Ptr{Float32}(res_in_dev.buf[].mapped_ptr + res_in_dev.offset)
+    pemb_in_ptr = pemb_in_dev === nothing ? Ptr{Float32}(0) : Ptr{Float32}(pemb_in_dev.buf[].mapped_ptr + pemb_in_dev.offset)
+    x_bar_ptr = Ptr{Float32}(x_bar_dev.buf[].mapped_ptr + x_bar_dev.offset)
+    moe_bar_ptr = Ptr{Float32}(moe_bar_dev.buf[].mapped_ptr + moe_bar_dev.offset)
+
+    # Preallocate fixed-capacity KV slabs so pointers stay stable across all T=1 steps
+    bq = Lava.vk_context().default_bq
+    NKV, HD = cfg.n_head_kv, cfg.head_dim
+    for il in 0:(n_layers - 1)
+        cfg.attn_layer[il+1] || continue
+        for dct in (st.k, st.v)
+            cur = get(dct, il, nothing)
+            if cur === nothing
+                dct[il] = Lava.LavaArray{Float32}(undef, max_ctx, NKV * HD)
+            elseif size(cur, 1) < max_ctx
+                bigger = Lava.LavaArray{Float32}(undef, max_ctx, NKV * HD)
+                if st.pos > 0
+                    _q4x_run!(_q4x_kv_copy_rows_kernel!, bigger, st.pos * NKV * HD, bigger, cur, st.pos)
+                    Lava.flush!(bq, bq.device)
+                end
+                Lava.unsafe_free!(cur)
+                dct[il] = bigger
+            end
+        end
+    end
+
+    # Classify GPU-resident vs CPU-MoE layers
+    n_gpu = n_layers - ncmoe
+    is_gpu_moe = fill(false, n_layers)
+    gpu_hots = Vector{Any}(undef, n_layers)
+    gpu_rts = Vector{Any}(undef, n_layers)
+    cpu_layers = Int[]
+    routers = Matrix{Float32}[]
+    ge_list = Gesso.Inference.GgufQuantSlice[]
+    ue_list = Gesso.Inference.GgufQuantSlice[]
+    de_list = Gesso.Inference.GgufQuantSlice[]
+    _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
+    for il in 0:(n_layers - 1)
+        p = "blk.$il."
+        ge = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_gate_exps.weight")
+        ue = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_up_exps.weight")
+        de = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_down_exps.weight")
+        rt_w = (il < n_gpu) ? _q4x_dev_router(dm, p * "ffn_gate_inp.weight") : nothing
+        if il < n_gpu && rt_w !== nothing && ge isa Gesso.Inference.GgufQuantSlice &&
+           ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice
+            hot = _lhot_layer_full!(ge, ue, de)
+            if _lhot_is_full(hot)
+                is_gpu_moe[il+1] = true
+                gpu_hots[il+1] = hot
+                gpu_rts[il+1] = rt_w
+                continue
+            end
+        end
+        rt_cpu = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_gate_inp.weight")
+        if !(rt_cpu isa Matrix{Float32} && ge isa Gesso.Inference.GgufQuantSlice &&
+             ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice)
+            return nothing
+        end
+        push!(cpu_layers, il)
+        push!(routers, rt_cpu)
+        push!(ge_list, ge)
+        push!(ue_list, ue)
+        push!(de_list, de)
+    end
+
+    # Pre-initialize conv/ssm/ple_conv state buffers & save host snapshots before warmup/capture
+    Lava.flush!(bq, bq.device)
+    saved_conv = Dict{Int,Array{Float32}}()
+    saved_ssm = Dict{Int,Array{Float32}}()
+    saved_ple = Dict{Int,Array{Float32}}()
+    for (il, a) in st.conv; saved_conv[il] = Array(a); end
+    for (il, a) in st.ssm; saved_ssm[il] = Array(a); end
+    for (il, a) in st.ple_conv; saved_ple[il] = Array(a); end
+
+    # Pre-compute PLE toggle per layer so buffer routing is 100% deterministic
+    ple_tags = Dict{Int,Symbol}()
+    ple_t = false
+    for il in 0:(n_layers - 1)
+        if il in cfg.ple_layers
+            ple_t = !ple_t
+            ple_tags[il] = ple_t ? :ple_out_a : :ple_out_b
+        end
+    end
+
+    # Emit one layer up through hc_ffn (returning res_after_attn, cur_ffn, inj_ffn)
+    function emit_layer_pre_moe!(res_in, il::Int)
+        res = res_in
+        if il in cfg.ple_layers
+            res = _q4x_dev_ple(dm, st, il, pemb_in_dev, res, nothing, 0;
+                               keep_out=false, out_tag=ple_tags[il])
+        end
+        cur_a, inj_a = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_attn"; own=true)
+        cur_a = cfg.attn_layer[il+1] ? _q4x_dev_attn_t1_ctrl(dm, st, il, cur_a, ctrl_dev) :
+                                       _q4x_dev_gdn(dm, st, il, cur_a, nothing, 0)
+        res = _q4x_dev_hc_combine!(res, cfg, res, cur_a, inj_a, 0)
+        cf_p, jf_p = _q4x_dev_hc_mix(dm, res, "blk.$il.hc_ffn"; own=true)
+        return res, cf_p, jf_p
+    end
+
+    function emit_gpu_moe_and_combine!(res, cf_g, jf_g, il::Int)
+        sh, sg = _q4x_emit_shexp_t1!(dm, il, cf_g)
+        ghot = gpu_hots[il+1]
+        grt = gpu_rts[il+1]
+        moe_hits = _q4x_buf(dm, :ffn_moe_hits, (1, NE), true)
+        moe_miss = _q4x_buf(dm, :ffn_moe_miss, (1, NE), true)
+        route_dev, _, _ = _q4x_gpu_route_device!(dm, grt, cf_g, 1, NE, ghot.gate.n_exp, cfg.n_used)
+        plan_dev = _lhot_win_plan_buf(max(1, 3 * cfg.n_used))
+        _q4x_route_to_plan_t1_kernel!(KA.get_backend(cf_g))(
+            plan_dev, route_dev, cfg.n_used; ndrange=32, workgroupsize=(32,),
+        )
+        _lhot_launch_win!(moe_hits, cf_g, ghot, plan_dev, cfg.n_used, 1)
+        shg = _q4x_buf(dm, :ffn_shg, (1, NE), true)
+        out = _q4x_buf(dm, :blk_out, (1, NE), true)
+        _q4x_run!(_q4x_shgate_fused_kernel!, out, NE, shg, out, moe_hits, moe_miss, true, false, sh, sg, 1)
+        return _q4x_dev_hc_combine!(res, cfg, res, out, jf_g, 0)
+    end
+
+    # Map each segment's exact buffer pointers via 1 warmup pass (also populates pipelines & state buffers!)
+    unsafe_store!(ctrl_ptr, Int32(st.pos), 1)
+    first_cpu = isempty(cpu_layers) ? n_layers : cpu_layers[1]
+
+    # Warmup pass (also ensures all st.conv / st.ssm / st.ple_conv exist!)
+    res_cur = res_in_dev
+    cpu_res_at = Vector{Any}(undef, length(cpu_layers))
+    cpu_cur_at = Vector{Any}(undef, length(cpu_layers))
+    cpu_inj_at = Vector{Any}(undef, length(cpu_layers))
+    cpu_sh_at = Vector{Any}(undef, length(cpu_layers))
+    cpu_sg_at = Vector{Any}(undef, length(cpu_layers))
+    cpu_idx = 0
+    for il in 0:(n_layers - 1)
+        res_cur, cur_f, inj_f = emit_layer_pre_moe!(res_cur, il)
+        if is_gpu_moe[il+1]
+            res_cur = emit_gpu_moe_and_combine!(res_cur, cur_f, inj_f, il)
+        else
+            cpu_idx += 1
+            _q4x_run!(_q4x_copy_f32_kernel!, x_bar_dev, NE, x_bar_dev, cur_f)
+            sh, sg = _q4x_emit_shexp_t1!(dm, il, cur_f)
+            cpu_res_at[cpu_idx] = res_cur
+            cpu_cur_at[cpu_idx] = cur_f
+            cpu_inj_at[cpu_idx] = inj_f
+            cpu_sh_at[cpu_idx] = sh
+            cpu_sg_at[cpu_idx] = sg
+            moe_hits = _q4x_buf(dm, :ffn_moe_hits, (1, NE), true)
+            shg = _q4x_buf(dm, :ffn_shg, (1, NE), true)
+            out = _q4x_buf(dm, :blk_out, (1, NE), true)
+            _q4x_run!(_q4x_shgate_fused_kernel!, out, NE, shg, out, moe_hits, moe_bar_dev, false, true, sh, sg, 1)
+            res_cur = _q4x_dev_hc_combine!(res_cur, cfg, res_cur, out, inj_f, 0)
+        end
+    end
+    res_out_dev = res_cur
+    Lava.flush!(bq, bq.device)
+
+    # Now capture each segment cleanly with barrier_elision=false, barrier_mode=:memory
+    prev_elide = bq.barrier_elision
+    prev_mode = bq.barrier_mode
+    bq.barrier_elision = false
+    bq.barrier_mode = :memory
+    seg_gpu_prefix = nothing
+    seg_shexp = Vector{Lava.CapturedSequence}(undef, length(cpu_layers))
+    seg_post = Vector{Lava.CapturedSequence}(undef, length(cpu_layers))
+    try
+        seg_gpu_prefix = Lava.capture(bq) do
+            r = res_in_dev
+            for il in 0:(first_cpu - 1)
+                r, cf, jf = emit_layer_pre_moe!(r, il)
+                r = emit_gpu_moe_and_combine!(r, cf, jf, il)
+            end
+            if first_cpu < n_layers
+                _, cf, _ = emit_layer_pre_moe!(r, first_cpu)
+                _q4x_run!(_q4x_copy_f32_kernel!, x_bar_dev, NE, x_bar_dev, cf)
+            end
+        end
+        for k in 1:length(cpu_layers)
+            let il_k = cpu_layers[k],
+                next_cpu = k < length(cpu_layers) ? cpu_layers[k + 1] : n_layers,
+                cf_k = cpu_cur_at[k],
+                res_k = cpu_res_at[k],
+                inj_k = cpu_inj_at[k],
+                sh_k = cpu_sh_at[k],
+                sg_k = cpu_sg_at[k]
+                seg_shexp[k] = Lava.capture(bq) do
+                    _q4x_emit_shexp_t1!(dm, il_k, cf_k)
+                end
+                seg_post[k] = Lava.capture(bq) do
+                    mh_b = _q4x_buf(dm, :ffn_moe_hits, (1, NE), true)
+                    shg_b = _q4x_buf(dm, :ffn_shg, (1, NE), true)
+                    out_b = _q4x_buf(dm, :blk_out, (1, NE), true)
+                    _q4x_run!(_q4x_shgate_fused_kernel!, out_b, NE, shg_b, out_b, mh_b, moe_bar_dev, false, true, sh_k, sg_k, 1)
+                    r = _q4x_dev_hc_combine!(res_k, cfg, res_k, out_b, inj_k, 0)
+                    for jl in (il_k + 1):(next_cpu - 1)
+                        r, cf, jf = emit_layer_pre_moe!(r, jl)
+                        r = emit_gpu_moe_and_combine!(r, cf, jf, jl)
+                    end
+                    if next_cpu < n_layers
+                        _, cf_next, _ = emit_layer_pre_moe!(r, next_cpu)
+                        _q4x_run!(_q4x_copy_f32_kernel!, x_bar_dev, NE, x_bar_dev, cf_next)
+                    end
+                end
+            end
+        end
+    finally
+        bq.barrier_elision = prev_elide
+        bq.barrier_mode = prev_mode
+    end
+
+    # Restore conv/ssm/ple_conv state modified by warmup + capture dry-run
+    for (il, a) in st.conv
+        h = get(saved_conv, il, nothing)
+        if h === nothing; fill!(a, 0.0f0); else; copyto!(a, h); end
+    end
+    for (il, a) in st.ssm
+        h = get(saved_ssm, il, nothing)
+        if h === nothing; fill!(a, 0.0f0); else; copyto!(a, h); end
+    end
+    for (il, a) in st.ple_conv
+        h = get(saved_ple, il, nothing)
+        if h === nothing; fill!(a, 0.0f0); else; copyto!(a, h); end
+    end
+    Lava.flush!(bq, bq.device)
+
+    return Q4XT1Capture(
+        n_layers, ncmoe, max_ctx,
+        ctrl_dev, ctrl_ptr,
+        res_in_dev, res_in_ptr,
+        pemb_in_dev, pemb_in_ptr,
+        x_bar_dev, x_bar_ptr,
+        moe_bar_dev, moe_bar_ptr,
+        res_out_dev,
+        seg_gpu_prefix, cpu_layers, seg_shexp, seg_post,
+        routers, ge_list, ue_list, de_list,
+    )
+end
+
+function _q4x_run_t1_capture!(
+    dm::LavaQwen4exp, st::LavaQwen4expState, cap::Q4XT1Capture,
+    res_host::Matrix{Float32}, pemb_host::Union{Nothing,Matrix{Float32}},
+)
+    cfg = dm.cpu.cfg
+    NE, HC = cfg.n_embd, cfg.n_hc
+    bq = Lava.vk_context().default_bq
+    unsafe_store!(cap.ctrl_ptr, Int32(st.pos), 1)
+    GC.@preserve res_host unsafe_copyto!(cap.res_in_ptr, pointer(res_host), length(res_host))
+    if pemb_host !== nothing && cap.pemb_in_dev !== nothing
+        GC.@preserve pemb_host unsafe_copyto!(cap.pemb_in_ptr, pointer(pemb_host), length(pemb_host))
+    end
+    Lava.replay!(cap.seg_gpu_prefix)
+    Lava.flush!(bq, bq.device)
+
+    ncpu = length(cap.cpu_layers)
+    if ncpu > 0
+        xh = _q4x_host_f32_buf(dm, :ffn_xh, (1, NE))
+        moe_h = _q4x_host_f32_buf(dm, :ffn_moe_h, (1, NE))
+        for k in 1:ncpu
+            Lava.replay!(cap.seg_shexp[k])
+            GC.@preserve xh unsafe_copyto!(pointer(xh), cap.x_bar_ptr, NE)
+            Gesso.Inference._q4x_moe!(moe_h, xh, cap.routers[k], cap.ge[k], cap.ue[k], cap.de[k], cfg.n_used)
+            GC.@preserve moe_h unsafe_copyto!(cap.moe_bar_ptr, pointer(moe_h), NE)
+            Lava.replay!(cap.seg_post[k])
+            Lava.flush!(bq, bq.device)
+        end
+    end
+    # Return a fresh device copy owned by caller (caller may call Lava.unsafe_free!(r))
+    ret = Lava.LavaArray{Float32}(undef, 1, HC * NE)
+    _q4x_run!(_q4x_copy_f32_kernel!, ret, HC * NE, ret, cap.res_out_dev)
+    st.pos += 1
+    return ret
 end
 
 # --- forward and logits -----------------------------------------------------
@@ -1902,6 +2509,23 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
         il in cfg.ple_layers && (last_ple = il)
     end
     res_host = repeat(e, 1, cfg.n_hc)
+    pemb_host = isempty(cfg.ple_layers) ? nothing : Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks)
+
+    # Unlock 2: Lava.capture / replay! fast path for T=1 when static -ncmoe split is active
+    ncmoe = _q4x_ncmoe_setting(dm)
+    if T == 1 && own && fc == 0 && tap_layers === nothing && gdn_replay === nothing &&
+       ncmoe >= 0 && get(ENV, "GESSO_Q4X_CAPTURE", "1") != "0"
+        cap = st.t1_cap
+        pemb_cols = pemb_host === nothing ? 0 : size(pemb_host, 2)
+        if !(cap isa Q4XT1Capture) || cap.n_layers != n_layers || cap.ncmoe != ncmoe || st.pos + 1 > cap.max_ctx
+            cap = _q4x_build_t1_capture!(dm, st, n_layers, ncmoe, pemb_cols)
+            st.t1_cap = cap
+        end
+        if cap isa Q4XT1Capture
+            return _q4x_run_t1_capture!(dm, st, cap, res_host, pemb_host)
+        end
+    end
+
     res = if own && last_ple >= 0
         rb = _q4x_buf(dm, :q4x_res_init, size(res_host), true)
         GC.@preserve res_host Lava.copy_buffer!(:upload, rb.buf[], Ptr{UInt8}(pointer(res_host)), sizeof(res_host); offset=rb.offset)
@@ -1909,10 +2533,9 @@ function Gesso.Inference.qwen4exp_forward!(dm::LavaQwen4exp, st::LavaQwen4expSta
     else
         Lava.LavaArray{Float32}(res_host)
     end
-    pemb = if isempty(cfg.ple_layers)
+    pemb = if pemb_host === nothing
         nothing
     else
-        pemb_host = Gesso.Inference._q4x_ple_embed(dm.cpu, st.host, toks)
         if own
             pb = _q4x_buf(dm, :q4x_pemb, size(pemb_host), true)
             GC.@preserve pemb_host Lava.copy_buffer!(:upload, pb.buf[], Ptr{UInt8}(pointer(pemb_host)), sizeof(pemb_host); offset=pb.offset)
