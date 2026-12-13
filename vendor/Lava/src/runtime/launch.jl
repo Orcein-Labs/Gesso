@@ -648,9 +648,12 @@ overwrite exactly those bytes — the replay would then dispatch a live pipeline
 against another kernel's arguments. Capturing reserves the slabs it filled.
 """
 function reserve_arg_slabs!(bq::BatchQueue)
-    bq.reserved_arg_slabs = max(bq.reserved_arg_slabs, bq.arg_slab_idx)
-    bq.arg_slab_idx = bq.reserved_arg_slabs + 1
-    bq.arg_slab_offset = 0
+    if bq.arg_slab_idx > bq.reserved_arg_slabs
+        bq.reserved_arg_slabs = bq.arg_slab_idx
+        bq.reserved_arg_offset = bq.arg_slab_offset
+    elseif bq.arg_slab_idx == bq.reserved_arg_slabs
+        bq.reserved_arg_offset = max(bq.reserved_arg_offset, bq.arg_slab_offset)
+    end
     return
 end
 
@@ -704,8 +707,13 @@ end
 
 """Reset arg buffer slab allocator for `bq` after its in_flight batches drained."""
 function reset_arg_buffer_pool!(bq::BatchQueue)
-    bq.arg_slab_idx = bq.reserved_arg_slabs + 1
-    bq.arg_slab_offset = 0
+    if bq.reserved_arg_slabs > 0
+        bq.arg_slab_idx = bq.reserved_arg_slabs
+        bq.arg_slab_offset = bq.reserved_arg_offset
+    else
+        bq.arg_slab_idx = 1
+        bq.arg_slab_offset = 0
+    end
     bq.arg_alloc_count = 0
     bq.arg_pool_frontier = UInt64(0)
 end

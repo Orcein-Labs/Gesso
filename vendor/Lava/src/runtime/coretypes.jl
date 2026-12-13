@@ -321,6 +321,7 @@ mutable struct Diagnostics
     pipeline_compile_misses::Vector{String}
     pipeline_compiles_refused::Int
     # Lifetime dispatch counters. Atomics: `submit!` may run off the main thread.
+    submit_counter::Threads.Atomic{Int}
     flush_counter::Threads.Atomic{Int}
     total_dispatches::Threads.Atomic{Int}
 end
@@ -332,7 +333,7 @@ Diagnostics() = Diagnostics(false, false, false, false, false, false, false, UIn
                             Dict{Symbol,Tuple{Int,Int}}(), ReentrantLock(),
                             String[], Float64[], String[], Int[],
                             String[], 0,
-                            Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
+                            Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), Threads.Atomic{Int}(0))
 
 # ── Per-device state ─────────────────────────────────────────────────────────
 

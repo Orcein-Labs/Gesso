@@ -324,6 +324,7 @@ function dump_state(; io::IO=stdout)
         println(io, "Free cmd bufs: $(length(bq.free_cmd_bufs))")
         ctx === nothing || println(io, "CB split threshold: $(ctx.default_bq.cb_split_threshold)")
     end
+    println(io, "Submits: $(ctx === nothing ? 0 : ctx.diag.submit_counter[])")
     println(io, "Flushes: $(ctx === nothing ? 0 : ctx.diag.flush_counter[])")
     println(io, "Total dispatches: $(ctx === nothing ? 0 : ctx.diag.total_dispatches[])")
     ctx === nothing || println(io, "Dispatch logging: $(ctx.diag.dispatch_logging)")
