@@ -726,6 +726,11 @@ else
                     @test (ctx.diag.total_dispatches[] - dp0) <= 16
                 end
             end
+
+            # Goblin P1 guard: when st.pos >= max_ctx (qsa_top_k), _q4x_build_t1_capture! returns nothing cleanly
+            dst_oob = _lq4_inf.qwen4exp_device_state(dm)
+            dst_oob.pos = max(cfg.qsa_top_k, 2048)
+            @test _lq4_ext._q4x_build_t1_capture!(dm, dst_oob, cfg.n_layer, 2, 0) === nothing
         finally
             old_ncmoe === nothing ? delete!(ENV, "GESSO_NCMOE") : (ENV["GESSO_NCMOE"] = old_ncmoe)
             old_cap === nothing ? delete!(ENV, "GESSO_Q4X_CAPTURE") : (ENV["GESSO_Q4X_CAPTURE"] = old_cap)

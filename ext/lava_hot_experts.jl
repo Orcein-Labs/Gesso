@@ -281,6 +281,20 @@ function _lhot_layer_full!(gate, up, down)
     for (pool, bank) in ((pg, gate), (pu, up), (pd, down))
         _lhot_upload_run!(pool, bank, es)
     end
+    # Release mmap page-cache RSS for fully GPU-resident banks so CPU VmHWM stays well below 14 GiB
+    @static if Sys.islinux()
+        for bank in (gate, up, down)
+            nb = Int64(bank.n_exp) * Int64(bank.bytes_per_expert)
+            nb > 0 || continue
+            GC.@preserve bank begin
+                base_ptr = pointer(bank.data, bank.offset0 + 1)
+                addr = UInt(base_ptr)
+                aligned_addr = addr & ~UInt(4095)
+                adv_len = Csize_t(nb + Int64(addr - aligned_addr))
+                ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(aligned_addr), adv_len, Cint(4))
+            end
+        end
+    end
     hot.nslots = nexp
     hot.pg, hot.pu, hot.pd = pg, pu, pd
     hot.pg_u32 = _lhot_u32_view(pg.data)

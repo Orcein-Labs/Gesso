@@ -2118,7 +2118,7 @@ function _q4x_dev_attn_t1_ctrl(dm::LavaQwen4exp, st::LavaQwen4expState, il::Int,
     return _q4x_dmm(dm, og, p * "attn_output.weight", :blk_out, true)
 end
 
-struct Q4XT1Capture{S}
+struct Q4XT1Capture{S,R,E}
     n_layers::Int
     ncmoe::Int
     max_ctx::Int
@@ -2137,18 +2137,20 @@ struct Q4XT1Capture{S}
     cpu_layers::Vector{Int}
     seg_shexp::Vector{S}
     seg_post::Vector{S}
-    routers::Vector{Matrix{Float32}}
-    ge::Vector{Gesso.Inference.GgufQuantSlice}
-    ue::Vector{Gesso.Inference.GgufQuantSlice}
-    de::Vector{Gesso.Inference.GgufQuantSlice}
+    routers::Vector{R}
+    ge::Vector{E}
+    ue::Vector{E}
+    de::Vector{E}
 end
 
-function _q4x_try_bar_buf(dm::LavaQwen4exp, tag::Symbol, ::Type{T}, dims::Tuple{Vararg{Int}}) where {T}
+function _q4x_try_bar_buf(dm::LavaQwen4exp, tag::Symbol, ::Type{T}, dims::Tuple{Vararg{Int}};
+                          host_cached::Bool=false) where {T}
     key = (tag, dims)
     a = get(dm.scratch, key, nothing)
     if a === nothing
         a = try
-            Lava.LavaArray{T}(undef, dims...; unified=true)
+            host_cached ? Lava.LavaArray{T}(undef, dims...; host_cached=true) :
+                          Lava.LavaArray{T}(undef, dims...; unified=true)
         catch err
             err isa InterruptException && rethrow(err)
             return nothing
@@ -2156,6 +2158,49 @@ function _q4x_try_bar_buf(dm::LavaQwen4exp, tag::Symbol, ::Type{T}, dims::Tuple{
         dm.scratch[key] = a
     end
     return a::Lava.LavaArray{T,length(dims)}
+end
+
+const _Q4X_PREFAULT_CAP_BYTES = Int64(9_400) << 20  # 9.18 GiB cap keeps PeakVmHWM <= 14 GiB
+
+function _q4x_prefault_cpu_moe!(
+    dm::LavaQwen4exp,
+    ge_list::AbstractVector,
+    ue_list::AbstractVector,
+    de_list::AbstractVector,
+    ncmoe::Int,
+)
+    get(ENV, "GESSO_NCMOE_PREFAULT", "1") == "0" && return Int64(0)
+    key = (:t1_prefaulted, (ncmoe,))
+    haskey(dm.scratch, key) && return Int64(0)
+    dm.scratch[key] = true
+    touched = Int64(0)
+    acc = UInt8(0)
+    for k in eachindex(ge_list)
+        for s in (ge_list[k], ue_list[k], de_list[k])
+            s isa Gesso.Inference.GgufQuantSlice || continue
+            nbytes = Int64(s.n_exp) * Int64(s.bytes_per_expert)
+            (nbytes <= 0 || touched + nbytes > _Q4X_PREFAULT_CAP_BYTES) && continue
+            GC.@preserve s begin
+                base_ptr = pointer(s.data, s.offset0 + 1)
+                @static if Sys.islinux()
+                    # Page-align downward for madvise(MADV_WILLNEED = 3)
+                    addr = UInt(base_ptr)
+                    aligned_addr = addr & ~UInt(4095)
+                    adv_len = Csize_t(nbytes + Int64(addr - aligned_addr))
+                    ccall(:madvise, Cint, (Ptr{Cvoid}, Csize_t, Cint), Ptr{Cvoid}(aligned_addr), adv_len, Cint(3))
+                end
+                # Sequential 4 KiB stride touch ensures zero minor/major page faults in decode
+                off = Int64(1)
+                while off <= nbytes
+                    acc ⊻= unsafe_load(base_ptr, off)
+                    off += Int64(4096)
+                end
+            end
+            touched += nbytes
+        end
+    end
+    dm.scratch[(:t1_prefault_acc, (ncmoe,))] = acc
+    return touched
 end
 
 function _q4x_emit_shexp_t1!(dm::LavaQwen4exp, il::Int, x::Lava.LavaArray{Float32,2})
@@ -2192,12 +2237,13 @@ function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layer
     if any(il -> cfg.attn_layer[il+1] && cfg.compress[il+1] > 0, 0:(n_layers-1)) && cfg.qsa_top_k > 0
         max_ctx = cfg.qsa_top_k
     end
+    st.pos + 1 <= max_ctx || return nothing
 
-    # Ensure BAR-mapped control & I/O buffers exist
+    # Ensure BAR-mapped control/write buffers and HOST_CACHED D2H readback buffer exist
     ctrl_dev = _q4x_try_bar_buf(dm, :t1_ctrl, Int32, (4,))
     res_in_dev = _q4x_try_bar_buf(dm, :t1_res_in, Float32, (1, HC * NE))
     pemb_in_dev = pemb_cols > 0 ? _q4x_try_bar_buf(dm, :t1_pemb_in, Float32, (1, pemb_cols)) : nothing
-    x_bar_dev = _q4x_try_bar_buf(dm, :t1_x_bar, Float32, (1, NE))
+    x_bar_dev = _q4x_try_bar_buf(dm, :t1_x_bar, Float32, (1, NE); host_cached=true)
     moe_bar_dev = _q4x_try_bar_buf(dm, :t1_moe_bar, Float32, (1, NE))
     (ctrl_dev === nothing || res_in_dev === nothing || x_bar_dev === nothing || moe_bar_dev === nothing) && return nothing
     pemb_cols > 0 && pemb_in_dev === nothing && return nothing
@@ -2239,10 +2285,10 @@ function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layer
     gpu_hots = Vector{Any}(undef, n_layers)
     gpu_rts = Vector{Any}(undef, n_layers)
     cpu_layers = Int[]
-    routers = Matrix{Float32}[]
-    ge_list = Gesso.Inference.GgufQuantSlice[]
-    ue_list = Gesso.Inference.GgufQuantSlice[]
-    de_list = Gesso.Inference.GgufQuantSlice[]
+    routers_raw = Any[]
+    ge_raw = Any[]
+    ue_raw = Any[]
+    de_raw = Any[]
     _LHOT_PENDING[] = max(Int64(0), dm.dense_total - dm.bytes[])
     for il in 0:(n_layers - 1)
         p = "blk.$il."
@@ -2260,17 +2306,21 @@ function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layer
                 continue
             end
         end
-        rt_cpu = Gesso.Inference._q4x_w(dm.cpu, p * "ffn_gate_inp.weight")
-        if !(rt_cpu isa Matrix{Float32} && ge isa Gesso.Inference.GgufQuantSlice &&
-             ue isa Gesso.Inference.GgufQuantSlice && de isa Gesso.Inference.GgufQuantSlice)
-            return nothing
-        end
         push!(cpu_layers, il)
-        push!(routers, rt_cpu)
-        push!(ge_list, ge)
-        push!(ue_list, ue)
-        push!(de_list, de)
+        push!(routers_raw, Gesso.Inference._q4x_w(dm.cpu, p * "ffn_gate_inp.weight"))
+        push!(ge_raw, ge)
+        push!(ue_raw, ue)
+        push!(de_raw, de)
     end
+    R = isempty(routers_raw) ? Matrix{Float32} : typeof(routers_raw[1])
+    E = isempty(ge_raw) ? Gesso.Inference.GgufQuantSlice : typeof(ge_raw[1])
+    routers = R[r for r in routers_raw]
+    ge_list = E[x for x in ge_raw]
+    ue_list = E[x for x in ue_raw]
+    de_list = E[x for x in de_raw]
+
+    # Pre-fault CPU-MoE mmap slices once per (dm, ncmoe) within RSS cap to eliminate NVMe page faults
+    !isempty(cpu_layers) && _q4x_prefault_cpu_moe!(dm, ge_list, ue_list, de_list, ncmoe)
 
     # Pre-initialize conv/ssm/ple_conv state buffers & save host snapshots before warmup/capture
     Lava.flush!(bq, bq.device)
@@ -2359,15 +2409,17 @@ function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layer
     res_out_dev = res_cur
     Lava.flush!(bq, bq.device)
 
-    # Now capture each segment cleanly with barrier_elision=false, barrier_mode=:memory
+    # Now capture each segment cleanly with safe per-buffer barrier elision (default on)
     prev_elide = bq.barrier_elision
     prev_mode = bq.barrier_mode
-    bq.barrier_elision = false
+    use_elide = get(ENV, "GESSO_Q4X_BARRIER_ELISION", "1") != "0"
+    bq.barrier_elision = use_elide
     bq.barrier_mode = :memory
     seg_gpu_prefix = nothing
     seg_shexp = Vector{Lava.CapturedSequence}(undef, length(cpu_layers))
     seg_post = Vector{Lava.CapturedSequence}(undef, length(cpu_layers))
     try
+        use_elide && Lava.reset_barrier_elision!(bq)
         seg_gpu_prefix = Lava.capture(bq) do
             r = res_in_dev
             for il in 0:(first_cpu - 1)
@@ -2387,9 +2439,11 @@ function _q4x_build_t1_capture!(dm::LavaQwen4exp, st::LavaQwen4expState, n_layer
                 inj_k = cpu_inj_at[k],
                 sh_k = cpu_sh_at[k],
                 sg_k = cpu_sg_at[k]
+                use_elide && Lava.reset_barrier_elision!(bq)
                 seg_shexp[k] = Lava.capture(bq) do
                     _q4x_emit_shexp_t1!(dm, il_k, cf_k)
                 end
+                use_elide && Lava.reset_barrier_elision!(bq)
                 seg_post[k] = Lava.capture(bq) do
                     mh_b = _q4x_buf(dm, :ffn_moe_hits, (1, NE), true)
                     shg_b = _q4x_buf(dm, :ffn_shg, (1, NE), true)
