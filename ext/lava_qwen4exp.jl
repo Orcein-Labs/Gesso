@@ -35,11 +35,11 @@ end
 mutable struct LavaQwen4expState
     pos::Int
     host::Gesso.Inference.Qwen4expState
-    conv::Dict{Int,Any}
-    ssm::Dict{Int,Any}
-    k::Dict{Int,Any}
-    v::Dict{Int,Any}
-    ple_conv::Dict{Int,Any}
+    conv::Dict{Int, Lava.LavaArray{Float32, 2}}
+    ssm::Dict{Int, Lava.LavaArray{Float32, 3}}
+    k::Dict{Int, Lava.LavaArray{Float32, 2}}
+    v::Dict{Int, Lava.LavaArray{Float32, 2}}
+    ple_conv::Dict{Int, Lava.LavaArray{Float32, 2}}
     t1_cap::Any
 end
 
@@ -95,8 +95,16 @@ end
 
 
 function Gesso.Inference.qwen4exp_device_state(dm::LavaQwen4exp)
-    return LavaQwen4expState(0, Gesso.Inference.Qwen4expState(dm.cpu.cfg),
-        Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), Dict{Int,Any}(), nothing)
+    return LavaQwen4expState(
+        0,
+        Gesso.Inference.Qwen4expState(dm.cpu.cfg),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 3}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        Dict{Int, Lava.LavaArray{Float32, 2}}(),
+        nothing,
+    )
 end
 
 mutable struct Q4XDeviceReplay
@@ -1254,7 +1262,8 @@ end
     dst[i] = src[i]
 end
 
-# Causal GQA attention fallback for HD > 256.
+# Causal GQA attention fallback for HD > 256 (1-pass online FlashAttention softmax:
+# reads K once instead of 3x).
 @kernel cpu=false function _q4x_attn_kernel!(o, q, K, V, scale::Float32, grp::Int, HD::Int, p0::Int, T::Int, n::Int)
     i = @index(Global, Linear)
     i <= n || return
@@ -1264,21 +1273,7 @@ end
     qb = h * HD
     lim = p0 + t
     mx = -Inf32
-    for u in 1:lim
-        sc = 0.0f0
-        for d in 1:HD
-            sc += q[t, qb+d] * K[u, kb+d]
-        end
-        mx = max(mx, sc * scale)
-    end
     z = 0.0f0
-    for u in 1:lim
-        sc = 0.0f0
-        for d in 1:HD
-            sc += q[t, qb+d] * K[u, kb+d]
-        end
-        z += exp(sc * scale - mx)
-    end
     for d in 1:HD
         o[t, qb+d] = 0.0f0
     end
@@ -1287,10 +1282,19 @@ end
         for d in 1:HD
             sc += q[t, qb+d] * K[u, kb+d]
         end
-        w = exp(sc * scale - mx) / z
+        s = sc * scale
+        mx_new = max(mx, s)
+        alpha = mx == -Inf32 ? 0.0f0 : exp(mx - mx_new)
+        w = exp(s - mx_new)
+        z = z * alpha + w
         for d in 1:HD
-            o[t, qb+d] += w * V[u, kb+d]
+            o[t, qb+d] = o[t, qb+d] * alpha + w * V[u, kb+d]
         end
+        mx = mx_new
+    end
+    invz = 1.0f0 / z
+    for d in 1:HD
+        o[t, qb+d] *= invz
     end
 end
 
@@ -2682,7 +2686,7 @@ function Q4XDeviceSnapshot()
     )
 end
 
-function _q4x_dict_snap!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{Int, Any}) where N
+function _q4x_dict_snap!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{Int, Lava.LavaArray{Float32, N}}) where N
     for il in sort!(collect(keys(dst)))
         if !haskey(src, il)
             Lava.unsafe_free!(dst[il])
@@ -2690,7 +2694,7 @@ function _q4x_dict_snap!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{I
         end
     end
     for il in sort!(collect(keys(src)))
-        xa = src[il]::Lava.LavaArray{Float32, N}
+        xa = src[il]
         cur = get(dst, il, nothing)
         if cur === nothing || size(cur) != size(xa)
             cur !== nothing && Lava.unsafe_free!(cur)
@@ -2702,19 +2706,18 @@ function _q4x_dict_snap!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{I
     return nothing
 end
 
-function _q4x_dict_restore!(dst::Dict{Int, Any}, src::Dict{Int, Lava.LavaArray{Float32, N}}) where N
+function _q4x_dict_restore!(dst::Dict{Int, Lava.LavaArray{Float32, N}}, src::Dict{Int, Lava.LavaArray{Float32, N}}) where N
     for il in sort!(collect(keys(dst)))
         if !haskey(src, il)
-            d = dst[il]
-            d isa Lava.LavaArray && Lava.unsafe_free!(d)
+            Lava.unsafe_free!(dst[il])
             delete!(dst, il)
         end
     end
     for il in sort!(collect(keys(src)))
         xa = src[il]
         cur = get(dst, il, nothing)
-        if !(cur isa Lava.LavaArray{Float32, N}) || size(cur) != size(xa)
-            cur isa Lava.LavaArray && Lava.unsafe_free!(cur)
+        if cur === nothing || size(cur) != size(xa)
+            cur !== nothing && Lava.unsafe_free!(cur)
             cur = Lava.LavaArray{Float32, N}(undef, size(xa)...)
             dst[il] = cur
         end

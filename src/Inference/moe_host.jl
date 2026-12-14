@@ -669,6 +669,8 @@ function (g::_MoeGateUpChunk)(c::Int)
         col = s + 1
         if _moe_k1_prep(g.simd, t)
             _moe_rows_k1!(g.gu1, t, sl.data, off0, rb, g.xp, (col - 1) * g.ff, j, jend)
+        elseif g.simd && t == GGML_TYPE_IQ3_S && Sys.ARCH === :x86_64
+            _dot_iq3s_q8k_rows_avx2!(g.gu, (col - 1) * g.ff, sl.data, off0, rb, g.xq, j, jend)
         else
             @inbounds for jj in j:jend
                 g.gu[jj, col] =
@@ -731,6 +733,8 @@ function (g::_MoeDownChunk)(c::Int)
         off0 = _quant_expert_off0(g.down, e)
         if _moe_k1_prep(g.simd, t)
             _moe_rows_k1!(g.dn1, t, g.down.data, off0, rb, g.hp[k], (k - 1) * g.h, j, jend)
+        elseif g.simd && t == GGML_TYPE_IQ3_S && Sys.ARCH === :x86_64
+            _dot_iq3s_q8k_rows_avx2!(g.dn, (k - 1) * g.h, g.down.data, off0, rb, g.hq[k], j, jend)
         else
             xq = g.hq[k]
             @inbounds for jj in j:jend

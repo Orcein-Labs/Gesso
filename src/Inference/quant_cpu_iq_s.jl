@@ -514,6 +514,115 @@ end
     return sumf
 end
 
+@inline function _iq3s_load_gs(b::Ptr{UInt8}, k::Int, pg::Ptr{UInt32}, ps::Ptr{UInt64})
+    qh = Int(unsafe_load(b + 66 + k))
+    qv = ltoh(unsafe_load(Ptr{UInt64}(b + 2 + 8 * k)))
+    sv = ltoh(unsafe_load(Ptr{UInt32}(b + 74 + 4 * k)))
+    g = (
+        VecElement(unsafe_load(pg, (Int(qv & 0xff) | ((qh << 8) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 8) & 0xff) | ((qh << 7) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 16) & 0xff) | ((qh << 6) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 24) & 0xff) | ((qh << 5) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 32) & 0xff) | ((qh << 4) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 40) & 0xff) | ((qh << 3) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int((qv >> 48) & 0xff) | ((qh << 2) & 256)) + 1)),
+        VecElement(unsafe_load(pg, (Int(qv >> 56) | ((qh << 1) & 256)) + 1)),
+    )
+    s = (
+        VecElement(unsafe_load(ps, Int(sv & 0xff) + 1)),
+        VecElement(unsafe_load(ps, Int((sv >> 8) & 0xff) + 1)),
+        VecElement(unsafe_load(ps, Int((sv >> 16) & 0xff) + 1)),
+        VecElement(unsafe_load(ps, Int(sv >> 24) + 1)),
+    )
+    return g, s
+end
+
+# Batched 2-row unrolled AVX2 IQ3_S GEMV over rows j0:j1.
+# Shares the <32 x i8> Q8_K activation load across 2 rows, uses packed
+# UInt64/UInt32 loads, and hoists bounds checks and table pointers out of the
+# row loop. Bit-exact with _dot_iq3s_q8k_avx2.
+@noinline function _dot_iq3s_q8k_rows_avx2!(
+    dst::AbstractArray{Float32},
+    dst_off::Int,
+    w::AbstractVector{UInt8},
+    off0::Int,
+    rb::Int,
+    x::Q8KVec,
+    j0::Int,
+    j1::Int,
+)
+    j0 > j1 && return dst
+    nb = length(x.d)
+    if nb == 0
+        @inbounds for j in j0:j1
+            dst[dst_off + j] = 0.0f0
+        end
+        return dst
+    end
+    row_bytes = 110 * nb
+    _q8k_check_row(w, off0 + (j0 - 1) * rb, row_bytes)
+    _q8k_check_row(w, off0 + (j1 - 1) * rb, row_bytes)
+    GC.@preserve dst w x begin
+        pw0 = pointer(w, off0 + 1)
+        pq = pointer(x.qs)
+        pg = pointer(IQ3S_GRID)
+        ps = pointer(_IQ_SIGN8_FULL_TAB)
+        j = j0
+        @inbounds while j + 1 <= j1
+            pw_a = pw0 + (j - 1) * rb
+            pw_b = pw_a + rb
+            sum_a = 0.0f0
+            sum_b = 0.0f0
+            for ib in 0:(nb-1)
+                ba = pw_a + 110 * ib
+                bb = pw_b + 110 * ib
+                xdi = x.d[ib+1]
+                da = _iq_f16_at(ba) * xdi
+                db = _iq_f16_at(bb) * xdi
+                sca = ltoh(unsafe_load(Ptr{UInt32}(ba + 106)))
+                scb = ltoh(unsafe_load(Ptr{UInt32}(bb + 106)))
+                acc_a = _IQ_ACC_ZERO
+                acc_b = _IQ_ACC_ZERO
+                pqi = pq + ib * QK_K
+                for k in 0:7
+                    a_vec = _load_q8_32_x86(pqi + 32 * k)
+                    ga, sa = _iq3s_load_gs(ba, k, pg, ps)
+                    gb, sb = _iq3s_load_gs(bb, k, pg, ps)
+                    lsa = Int32(2 * Int((sca >> (4 * k)) & 0x0f) + 1)
+                    lsb = Int32(2 * Int((scb >> (4 * k)) & 0x0f) + 1)
+                    acc_a = _iq3_sub_acc_vec_x86(acc_a, ga, sa, a_vec, lsa)
+                    acc_b = _iq3_sub_acc_vec_x86(acc_b, gb, sb, a_vec, lsb)
+                end
+                sum_a += da * Float32(_iq_hsum8(acc_a))
+                sum_b += db * Float32(_iq_hsum8(acc_b))
+            end
+            dst[dst_off + j] = sum_a
+            dst[dst_off + j + 1] = sum_b
+            j += 2
+        end
+        @inbounds if j <= j1
+            pw_a = pw0 + (j - 1) * rb
+            sum_a = 0.0f0
+            for ib in 0:(nb-1)
+                ba = pw_a + 110 * ib
+                da = _iq_f16_at(ba) * x.d[ib+1]
+                sca = ltoh(unsafe_load(Ptr{UInt32}(ba + 106)))
+                acc_a = _IQ_ACC_ZERO
+                pqi = pq + ib * QK_K
+                for k in 0:7
+                    a_vec = _load_q8_32_x86(pqi + 32 * k)
+                    ga, sa = _iq3s_load_gs(ba, k, pg, ps)
+                    lsa = Int32(2 * Int((sca >> (4 * k)) & 0x0f) + 1)
+                    acc_a = _iq3_sub_acc_vec_x86(acc_a, ga, sa, a_vec, lsa)
+                end
+                sum_a += da * Float32(_iq_hsum8(acc_a))
+            end
+            dst[dst_off + j] = sum_a
+        end
+    end
+    return dst
+end
+
 @noinline function _dot_iq1m_q8k_avx2(
     w::AbstractVector{UInt8},
     woff::Int,
