@@ -304,9 +304,9 @@ function _parse_call_body(body::AbstractString)
     start = last(f) + 1
     gt = findnext('>', body, start)
     gt === nothing && return nothing
-    name = _unquote(body[start:(gt-1)])
+    name = _unquote(body[start:prevind(body, gt)])
     fend = findnext("</function>", body, gt + 1)
-    fbody = fend === nothing ? body[(gt+1):end] : body[(gt+1):(first(fend)-1)]
+    fbody = fend === nothing ? body[(gt+1):end] : body[(gt+1):prevind(body, first(fend))]
 
     params = Tuple{String, String}[]
     pos = 1
@@ -318,8 +318,8 @@ function _parse_call_body(body::AbstractString)
         kgt === nothing && break
         pe = findnext("</parameter>", fbody, kgt + 1)
         pe === nothing && break
-        key = _unquote(fbody[ks:(kgt-1)])
-        push!(params, (key, _trim_value(fbody[(kgt+1):(first(pe)-1)])))
+        key = _unquote(fbody[ks:prevind(fbody, kgt)])
+        push!(params, (key, _trim_value(fbody[(kgt+1):prevind(fbody, first(pe))])))
         pos = last(pe) + 1
     end
     return (name, params)
@@ -328,8 +328,8 @@ end
 # The template writes one newline after the tag and one before the close tag.
 # Strip exactly one of each. Everything else in the value is the value.
 function _trim_value(v::AbstractString)
-    startswith(v, '\n') && (v = v[2:end])
-    endswith(v, '\n') && (v = v[1:(end-1)])
+    v = chopprefix(v, "\n")
+    v = chopsuffix(v, "\n")
     return String(v)
 end
 
@@ -337,7 +337,7 @@ function _unquote(s::AbstractString)
     t = strip(s)
     if length(t) >= 2 &&
        ((t[1] == '"' && t[end] == '"') || (t[1] == '\'' && t[end] == '\''))
-        return String(t[2:(end-1)])
+        return String(chop(t; head=1, tail=1))
     end
     return String(t)
 end

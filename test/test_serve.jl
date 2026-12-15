@@ -122,6 +122,25 @@ function sv_parser_cases()
         [sv_r("plan\n"), sv_c("café → "), sv_t(0, "get_weather", Dict("city" => "Lima"))];
         tools=W,
     )
+    # A multibyte character right before a tag or a closing quote must not
+    # split a UTF-8 sequence when the parser trims or unquotes.
+    add!(
+        sv_think("plan") * sv_call("get_weather", ["city" => "Zürich é"]),
+        [sv_r("plan\n"), sv_t(0, "get_weather", Dict("city" => "Zürich é"))];
+        tools=W,
+    )
+    add!(
+        sv_think("plan") *
+        "<tool_call>\n<function=get_weather>\n<parameter=city>São Paulo é</parameter>\n" *
+        "</function>\n</tool_call>",
+        [sv_r("plan\n"), sv_t(0, "get_weather", Dict("city" => "São Paulo é"))];
+        tools=W,
+    )
+    add!(
+        sv_think("plan") * sv_call("café", ["\"clé\"" => "naïve"]),
+        [sv_r("plan\n"), sv_t(0, "café", Dict("clé" => "naïve"))];
+        tools=W,
+    )
 
     add!("Hi there", [sv_c("Hi there")]; thinking=false)
     add!(
