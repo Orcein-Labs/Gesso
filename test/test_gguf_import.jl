@@ -297,5 +297,7 @@ end
             tr = Gesso.Inference._ggml_lib_traits(t)
             @test (tr.blck_size, tr.type_size) == (blck, tsize)
         end
+    else
+        @test_skip "libggml-base.so not present at $(_GGML_BIN)"
     end
 end
