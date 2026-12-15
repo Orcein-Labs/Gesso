@@ -101,8 +101,8 @@ function _advance!(p::Gemma4Parser, out::Vector{Any})
         if p.state === :tool
             i = _find(p.buf, _G4_TOOL_CLOSE)
             i === nothing && return
-            body = String(p.buf[1:(i-1)])
-            p.buf = p.buf[(i+length(_G4_TOOL_CLOSE)):end]
+            body = String(@view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+length(_G4_TOOL_CLOSE)-1))
             _close_tool!(p, out, body)
             p.state = :content
             p.lead_pending = true
@@ -111,8 +111,8 @@ function _advance!(p::Gemma4Parser, out::Vector{Any})
 
         i, kind, len = _g4_next_match(p)
         if i !== nothing
-            _g4_emit!(p, out, p.buf[1:(i-1)])
-            p.buf = p.buf[(i+len):end]
+            _g4_emit!(p, out, @view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+len-1))
             if kind === :thought_close
                 p.state = :content
                 p.lead_pending = true
@@ -122,7 +122,7 @@ function _advance!(p::Gemma4Parser, out::Vector{Any})
                 p.state = :tool
             else
                 p.stopped = true
-                p.buf = UInt8[]
+                empty!(p.buf)
                 return
             end
             continue
@@ -131,8 +131,8 @@ function _advance!(p::Gemma4Parser, out::Vector{Any})
         hold = max(_g4_partial_suffix(p), _utf8_incomplete_tail(p.buf))
         n = length(p.buf) - hold
         if n > 0
-            _g4_emit!(p, out, p.buf[1:n])
-            p.buf = p.buf[(n+1):end]
+            _g4_emit!(p, out, @view p.buf[1:n])
+            deleteat!(p.buf, 1:n)
         end
         return
     end

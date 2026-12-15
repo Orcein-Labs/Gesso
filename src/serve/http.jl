@@ -82,7 +82,8 @@ function read_request(io::IO)
         isempty(h) && break
         colon = findfirst(':', h)
         colon === nothing && throw(HTTPError(400, "malformed header line"))
-        headers[lowercase(strip(h[1:(colon-1)]))] = strip(h[(colon+1):end])
+        headers[lowercase(strip(SubString(h, 1, prevind(h, colon))))] =
+            String(strip(SubString(h, nextind(h, colon))))
     end
 
     # Clients such as curl hold a large body until the server agrees.

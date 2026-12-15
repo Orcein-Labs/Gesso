@@ -80,8 +80,8 @@ function _advance!(p::SparkParser, out::Vector{Any})
         if p.state === :tool
             i = _find(p.buf, _SP_TOOL_CLOSE)
             i === nothing && return
-            body = String(p.buf[1:(i-1)])
-            p.buf = p.buf[(i+length(_SP_TOOL_CLOSE)):end]
+            body = String(@view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+length(_SP_TOOL_CLOSE)-1))
             _close_tool!(p, out, body)
             p.state = :content
             p.lead_pending = true
@@ -90,8 +90,8 @@ function _advance!(p::SparkParser, out::Vector{Any})
 
         i, kind, len = _sp_next_match(p)
         if i !== nothing
-            _sp_emit!(p, out, p.buf[1:(i-1)])
-            p.buf = p.buf[(i+len):end]
+            _sp_emit!(p, out, @view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+len-1))
             if kind === :think_close
                 p.state = :content
                 p.lead_pending = true
@@ -101,7 +101,7 @@ function _advance!(p::SparkParser, out::Vector{Any})
                 p.state = :tool
             else
                 p.stopped = true
-                p.buf = UInt8[]
+                empty!(p.buf)
                 return
             end
             continue
@@ -110,8 +110,8 @@ function _advance!(p::SparkParser, out::Vector{Any})
         hold = max(_sp_partial_suffix(p), _utf8_incomplete_tail(p.buf))
         n = length(p.buf) - hold
         if n > 0
-            _sp_emit!(p, out, p.buf[1:n])
-            p.buf = p.buf[(n+1):end]
+            _sp_emit!(p, out, @view p.buf[1:n])
+            deleteat!(p.buf, 1:n)
         end
         return
     end
@@ -219,7 +219,7 @@ function _sp_parse_call(body::AbstractString)
         startswith(SubString(body, i), "<arg_key>") || return nothing
         kc = findnext("</arg_key>", body, i)
         kc === nothing && return nothing
-        key = body[(i+length("<arg_key>")):prevind(body, first(kc))]
+        key = SubString(body, i + ncodeunits("<arg_key>"), prevind(body, first(kc)))
         i = last(kc) + 1
         while i <= lastindex(body) && isspace(body[i])
             i = nextind(body, i)
@@ -227,7 +227,7 @@ function _sp_parse_call(body::AbstractString)
         startswith(SubString(body, i), "<arg_value>") || return nothing
         vc = findnext("</arg_value>", body, i)
         vc === nothing && return nothing
-        value = body[(i+length("<arg_value>")):prevind(body, first(vc))]
+        value = SubString(body, i + ncodeunits("<arg_value>"), prevind(body, first(vc)))
         any(p -> p[1] == key, params) && return nothing
         push!(params, (String(key), String(value)))
         i = last(vc) + 1

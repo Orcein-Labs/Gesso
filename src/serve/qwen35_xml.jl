@@ -135,8 +135,8 @@ function _advance!(p::QwenXMLParser, out::Vector{Any})
         if p.state === :tool
             i = _find(p.buf, _TOOL_CLOSE)
             i === nothing && return
-            body = String(p.buf[1:(i-1)])
-            p.buf = p.buf[(i+length(_TOOL_CLOSE)):end]
+            body = String(@view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+length(_TOOL_CLOSE)-1))
             _close_tool!(p, out, body)
             p.state = :content
             p.lead_pending = true
@@ -151,8 +151,8 @@ function _advance!(p::QwenXMLParser, out::Vector{Any})
 
         i, kind, len = _next_match(p)
         if i !== nothing
-            _emit!(p, out, p.buf[1:(i-1)])
-            p.buf = p.buf[(i+len):end]
+            _emit!(p, out, @view p.buf[1:(i-1)])
+            deleteat!(p.buf, 1:(i+len-1))
             if kind === :think_close
                 p.state = :content
                 p.lead_pending = true
@@ -160,7 +160,7 @@ function _advance!(p::QwenXMLParser, out::Vector{Any})
                 p.state = :tool
             else
                 p.stopped = true
-                p.buf = UInt8[]
+                empty!(p.buf)
                 return
             end
             continue
@@ -169,8 +169,8 @@ function _advance!(p::QwenXMLParser, out::Vector{Any})
         hold = max(_partial_suffix(p), _utf8_incomplete_tail(p.buf))
         n = length(p.buf) - hold
         if n > 0
-            _emit!(p, out, p.buf[1:n])
-            p.buf = p.buf[(n+1):end]
+            _emit!(p, out, @view p.buf[1:n])
+            deleteat!(p.buf, 1:n)
         end
         return
     end
@@ -185,7 +185,7 @@ function _open_think!(p::QwenXMLParser)
     rest = view(p.buf, j:length(p.buf))
     m = length(_THINK_OPEN)
     if length(rest) <= m
-        rest == view(_THINK_OPEN, 1:length(rest)) && return :hold
+        rest == view(_THINK_OPEN, eachindex(rest)) && return :hold
     elseif view(rest, 1:m) == _THINK_OPEN
         k = j + m
         k += p.buf[k] == 0x0a
@@ -304,9 +304,9 @@ function _parse_call_body(body::AbstractString)
     start = last(f) + 1
     gt = findnext('>', body, start)
     gt === nothing && return nothing
-    name = _unquote(body[start:prevind(body, gt)])
+    name = _unquote(SubString(body, start, prevind(body, gt)))
     fend = findnext("</function>", body, gt + 1)
-    fbody = fend === nothing ? body[(gt+1):end] : body[(gt+1):prevind(body, first(fend))]
+    fbody = fend === nothing ? SubString(body, nextind(body, gt)) : SubString(body, nextind(body, gt), prevind(body, first(fend)))
 
     params = Tuple{String, String}[]
     pos = 1
@@ -318,8 +318,8 @@ function _parse_call_body(body::AbstractString)
         kgt === nothing && break
         pe = findnext("</parameter>", fbody, kgt + 1)
         pe === nothing && break
-        key = _unquote(fbody[ks:prevind(fbody, kgt)])
-        push!(params, (key, _trim_value(fbody[(kgt+1):prevind(fbody, first(pe))])))
+        key = _unquote(SubString(fbody, ks, prevind(fbody, kgt)))
+        push!(params, (key, _trim_value(SubString(fbody, nextind(fbody, kgt), prevind(fbody, first(pe))))))
         pos = last(pe) + 1
     end
     return (name, params)
@@ -328,15 +328,13 @@ end
 # The template writes one newline after the tag and one before the close tag.
 # Strip exactly one of each. Everything else in the value is the value.
 function _trim_value(v::AbstractString)
-    v = chopprefix(v, "\n")
-    v = chopsuffix(v, "\n")
-    return String(v)
+    return String(chopsuffix(chopprefix(v, "\n"), "\n"))
 end
 
 function _unquote(s::AbstractString)
     t = strip(s)
     if length(t) >= 2 &&
-       ((t[1] == '"' && t[end] == '"') || (t[1] == '\'' && t[end] == '\''))
+       ((first(t) == '"' && last(t) == '"') || (first(t) == '\'' && last(t) == '\''))
         return String(chop(t; head=1, tail=1))
     end
     return String(t)

@@ -147,7 +147,8 @@ function handle_chat(srv::Server, req::HTTPRequest, io::IO, keepalive::Bool)::Bo
             cancelled[] = true
             _wake_waiters(srv.gate)
         end
-    catch
+    catch e
+        (e isa Base.IOError || e isa EOFError) || rethrow()
     end
 
     turn = Turn(
@@ -325,41 +326,52 @@ function _sync_text!(turn::Turn; final::Bool)
     return nothing
 end
 
+function _deliver_event!(turn::Turn, e::ReasoningDelta)
+    push!(turn.reasoning, e.text)
+    turn.stream && _write_event!(
+        turn,
+        _chunk(turn, Dict("reasoning_content" => e.text), nothing),
+    )
+    return nothing
+end
+
+function _deliver_event!(turn::Turn, e::ContentDelta)
+    push!(turn.content, e.text)
+    turn.stream &&
+        _write_event!(turn, _chunk(turn, Dict("content" => e.text), nothing))
+    return nothing
+end
+
+function _deliver_event!(turn::Turn, e::ToolCallDelta)
+    push!(turn.calls, e)
+    turn.stream && _write_event!(
+        turn,
+        _chunk(
+            turn,
+            Dict(
+                "tool_calls" => [
+                    Dict(
+                        "index" => e.index,
+                        "id" => e.id,
+                        "type" => "function",
+                        "function" => Dict(
+                            "name" => e.name,
+                            "arguments" => e.arguments,
+                        ),
+                    ),
+                ],
+            ),
+            nothing,
+        ),
+    )
+    return nothing
+end
+
+_deliver_event!(::Turn, ::Any) = nothing
+
 function _deliver!(turn::Turn, events)
     for e in events
-        if e isa ReasoningDelta
-            push!(turn.reasoning, e.text)
-            turn.stream && _write_event!(
-                turn,
-                _chunk(turn, Dict("reasoning_content" => e.text), nothing),
-            )
-        elseif e isa ContentDelta
-            push!(turn.content, e.text)
-            turn.stream &&
-                _write_event!(turn, _chunk(turn, Dict("content" => e.text), nothing))
-        elseif e isa ToolCallDelta
-            push!(turn.calls, e)
-            turn.stream && _write_event!(
-                turn,
-                _chunk(
-                    turn,
-                    Dict(
-                        "tool_calls" => [
-                            Dict(
-                                "index" => e.index,
-                                "id" => e.id,
-                                "type" => "function",
-                                "function" => Dict(
-                                    "name" => e.name,
-                                    "arguments" => e.arguments,
-                                ),
-                            ),
-                        ],
-                    ),
-                    nothing,
-                ),
-            )
-        end
+        _deliver_event!(turn, e)
     end
     return nothing
 end
