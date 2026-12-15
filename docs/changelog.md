@@ -37,6 +37,14 @@ This is the first tagged release.
   - a static GPU/CPU expert split (`GESSO_NCMOE`).
 - **VRAM and GC:** the VRAM budget is fixed, scratch GC spikes are gone, and `Lava.capture`/`replay!` is used for T=1 decode.
 
+### AMDGPU backend
+- Tested on an MI325X. `docs/backends.md` has a tested-hardware table.
+- Quantized dot kernels use one lane per sub-block.
+- Quantized prefill dequantizes the weights once, then runs a rocBLAS SGEMM.
+- Device GEMV/GEMM tests check against the KernelAbstractions CPU backend and an F64 reference.
+- The GGUF element decoders are shared between Lava and AMDGPU (`ext/gguf_elem_decode.jl`), and IQ1_M is in the shared set.
+- Fixed for KernelAbstractions 0.10.7 (`launch_setup` arity) and a `nothing` weight in the Gemma segment norm.
+
 ### CPU
 - Batched AVX2 IQ3_S MoE GEMV.
 - A unified Float32 path for experts that miss the GPU pool. This fixes a T=8 divergence.
