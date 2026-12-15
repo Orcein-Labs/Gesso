@@ -934,6 +934,7 @@ function _window_dense_ffn!(bt, hwin, subT, W, bufs, cpu, wl, zeros_like; eps)
     up = Activation(; shape=size(W.ffn_up), storage=W.ffn_up)
     @decode_sub :ffn_act cpu _dec_ffn_act!(cpu, act, gate, up, haskey(bt, :ffn_geglu), wl)
     @decode_sub :ffn_down cpu _window_matmul!(cpu, W.ffn_down, W.ffn_act, bt.wdown, wl, zeros_like)
+    _sandwich_post!(cpu, Activation(; shape=size(W.ffn_down), storage=W.ffn_down), bt, :ffn_post_rms, wl, eps, zeros_like)
     _add_storage!(hwin, W.ffn_down)
     return hwin
 end
@@ -1125,14 +1126,6 @@ function _decode_window!(
     tapX = zeros(Float32, isempty(taps) ? 0 : T, dim * length(taps))
     _window_tap_copy!(tapX, taps, 0, hwin, dim)
 
-    for bt in tensors.blocks
-        _block_mixer(bt) === :short_convolution && error(
-            "_decode_window!: short-convolution (LFM) blocks have no window path",
-        )
-        haskey(bt, :sandwich_norm) && error(
-            "_decode_window!: sandwich-norm blocks have no window path",
-        )
-    end
     recs = Vector{Any}(nothing, length(model.blocks))
     # per-window buffers the blocks hand to each other (attention row arrays, and
     # with `commit` the GDN records); reused when cached, released when ephemeral
@@ -1176,6 +1169,26 @@ function _decode_window!(
                 recs[bi] = nothing
             end
             subT = W.sub
+        elseif _block_mixer(bt) === :short_convolution
+            dim_sc = size(hwin, 2)
+            normed_a = Activation(; shape=(T, dim_sc), storage=W.normed)
+            rmsnorm!(cpu, normed_a, Activation(; shape=(T, dim_sc), storage=hwin), bt.attn_rms, wl; eps)
+            bcx_s = win_zl((T, 3 * dim_sc))
+            bcx_a = Activation(; shape=(T, 3 * dim_sc), storage=bcx_s)
+            @decode_sub :conv_in cpu _window_matmul!(cpu, bcx_s, W.normed, bt.wshort_in, wl, win_zl)
+            mixed_s = win_zl((T, dim_sc))
+            mixed_a = Activation(; shape=(T, dim_sc), storage=mixed_s)
+            hist_work = commit ? gdn_conv[bi] : copy(gdn_conv[bi])
+            @decode_sub :conv_mix cpu _short_conv_mix!(cpu, mixed_s, bcx_s, bt.wshort_conv.storage, hist_work)
+            @decode_sub :conv_out cpu _window_matmul!(cpu, W.sub, mixed_s, bt.wshort_out, wl, win_zl)
+            _sandwich_post!(cpu, Activation(; shape=(T, dim_sc), storage=W.sub), bt, :attn_post_rms, wl, eps, win_zl)
+            if !commit
+                recs[bi] = (; kind=:short_conv, bi, cpu, bcx_s, mixed_s, hist_after=hist_work, wshort_conv=bt.wshort_conv.storage)
+            else
+                mixed_s isa Matrix || _release_storage!(mixed_s)
+                bcx_s isa Matrix || _release_storage!(bcx_s)
+            end
+            subT = W.sub
         else
             subT = @decode_stage :attn_mixer cpu _window_attn_block!(
                 bt,
@@ -1201,8 +1214,18 @@ function _decode_window!(
                 rotary_dim,
                 shared,
             )
+            _sandwich_post!(cpu, Activation(; shape=size(subT), storage=subT), bt, :attn_post_rms, wl, eps, win_zl)
         end
         _window_ffn_block!(bt, hwin, subT, W, bufs, cpu, wl, win_zl; eps)
+        _maybe_loop_end_rms!(
+            cpu,
+            Activation(; shape=size(hwin), storage=hwin),
+            Activation(; shape=size(W.normed), storage=W.normed),
+            bt,
+            tensors,
+            wl,
+            eps,
+        )
         _window_tap_copy!(tapX, taps, bi, hwin, dim)
     end
 
@@ -1249,6 +1272,24 @@ function _commit_window!(win::_VerifyWindow, m::Int, gdn_conv, gdn_rec, h::Activ
     for bi in eachindex(win.recs)
         rec = win.recs[bi]
         rec === nothing && continue
+        if rec isa NamedTuple && get(rec, :kind, nothing) === :short_conv
+            if m == win.T
+                copyto!(gdn_conv[bi], rec.hist_after)
+            else
+                bcx_host = rec.bcx_s isa Array ? rec.bcx_s : Array(rec.bcx_s)
+                w_host = rec.wshort_conv isa Array ? rec.wshort_conv : Array(rec.wshort_conv)
+                hist_host = gdn_conv[bi] isa Array ? gdn_conv[bi] : Array(gdn_conv[bi])
+                dim_sc = size(hist_host, 1)
+                width_sc = size(w_host, 2)
+                mix_tmp = zeros(Float32, m, dim_sc)
+                @views _short_conv_mix!(CPUBackend(), mix_tmp, bcx_host[1:m, :], w_host, hist_host)
+                gdn_conv[bi] isa Array || copyto!(gdn_conv[bi], hist_host)
+            end
+            rec.mixed_s isa Matrix || _release_storage!(rec.mixed_s)
+            rec.bcx_s isa Matrix || _release_storage!(rec.bcx_s)
+            rec.hist_after isa Matrix || _release_storage!(rec.hist_after)
+            continue
+        end
         _commit_window_device!(rec, m, gdn_conv, gdn_rec, bi) && continue
         if m < win.T && !_VERIFY_WINDOW_SKIP_REPLAY[]
             _pool_run_chunks!(_GDNWindowChunk(gdn_rec[bi], rec.rec_out, rec, m), rec.nslab)

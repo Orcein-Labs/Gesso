@@ -154,16 +154,29 @@ function _lava_note_op!(op::Symbol, dt::UInt64)
     return
 end
 
+const _LAVA_DEFERRED_FREES = Lava.LavaArray[]
+
+function _lava_drain_deferred_frees!()
+    isempty(_LAVA_DEFERRED_FREES) && return nothing
+    for x in _LAVA_DEFERRED_FREES
+        Lava.unsafe_free!(x)
+    end
+    empty!(_LAVA_DEFERRED_FREES)
+    return nothing
+end
+
 function _lava_sync!()
-    a = _LAVA_DECODE_AUDIT
-    if a.enabled
+    a = _LAVA_DEFERRED_FREES
+    audit = _LAVA_DECODE_AUDIT
+    if audit.enabled
         t = time_ns()
         KA.synchronize(KALava())
-        a.sync_ns += time_ns() - t
-        a.syncs += 1
-        return
+        audit.sync_ns += time_ns() - t
+        audit.syncs += 1
+    else
+        KA.synchronize(KALava())
     end
-    KA.synchronize(KALava())
+    isempty(a) || _lava_drain_deferred_frees!()
     return
 end
 
@@ -178,12 +191,18 @@ _lava_after_op!(::Gesso.DecodeWorkload) = nothing
 Gesso.Inference._profile_sync(::LavaBackend) = _lava_sync!()
 
 # The block arena, a closed GenerateState and the prefill's dropped KV copies
-# hand their device arrays back here. Without this method they waited for a GC
-# finalizer, and a run after another in the same process could find the last
-# run's caches still holding the card. A LavaArray's DataRef is refcounted, so
-# freeing a view drops only the view's reference, and a batch that uses the
-# array holds its own (pin!), so in-flight work keeps its buffer.
-Gesso.Inference._release_storage!(x::Lava.LavaArray) = (Lava.unsafe_free!(x); nothing)
+# hand their device arrays back here. Deferring while a batch is open avoids
+# draining default_bq mid-layer when _arena_release! frees temporaries.
+function Gesso.Inference._release_storage!(x::Lava.LavaArray)
+    bq = Lava.vk_context().default_bq
+    if bq.active_batch !== nothing
+        push!(_LAVA_DEFERRED_FREES, x)
+        length(_LAVA_DEFERRED_FREES) >= 64 && _lava_sync!()
+    else
+        Lava.unsafe_free!(x)
+    end
+    return nothing
+end
 
 # A completed engine action leaves all primary device work synchronized.
 function Gesso.Inference._engine_boundary!(::LavaBackend)
@@ -818,7 +837,87 @@ function _lava_softmax_fused!(dst, scores)
     return dst
 end
 
-function _lava_softmax!(dst, scores; check_finite=true)
+const _LAVA_SOFTMAX_BAD_FLAG_LOCK = ReentrantLock()
+const _LAVA_SOFTMAX_BAD_FLAG = Ref{Union{Nothing, Lava.LavaArray{UInt32, 1}}}(nothing)
+const _LAVA_SOFTMAX_BAD_HOST = UInt32[0]
+
+function _lava_softmax_bad_flag()::Lava.LavaArray{UInt32, 1}
+    return lock(_LAVA_SOFTMAX_BAD_FLAG_LOCK) do
+        ctx = Lava.vk_context()
+        cur = _LAVA_SOFTMAX_BAD_FLAG[]
+        if cur === nothing || cur.buf.freed || cur.buf[].ctx !== ctx
+            cur = Lava.LavaArray{UInt32, 1}(undef, 1)
+            _LAVA_SOFTMAX_BAD_FLAG[] = cur
+        end
+        return cur::Lava.LavaArray{UInt32, 1}
+    end
+end
+
+function _lava_softmax_begin_check!()::Lava.LavaArray{UInt32, 1}
+    flag = _lava_softmax_bad_flag()
+    fill!(flag, UInt32(0))
+    return flag
+end
+
+function _lava_softmax_finish_check!(flag::Lava.LavaArray{UInt32, 1})
+    _LAVA_SOFTMAX_BAD_HOST[1] = UInt32(0)
+    GC.@preserve _LAVA_SOFTMAX_BAD_HOST Lava.copy_buffer!(
+        :download,
+        flag.buf[],
+        Ptr{UInt8}(pointer(_LAVA_SOFTMAX_BAD_HOST)),
+        sizeof(UInt32);
+        offset=flag.offset,
+    )
+    _LAVA_SOFTMAX_BAD_HOST[1] == UInt32(0) || throw(
+        gesso_error(ERR_NUMERICAL_INSTABILITY, "softmax!: no finite unmasked maximum"),
+    )
+    return nothing
+end
+
+# Non-mutating fused causal softmax + IEEE exponent-bit finiteness guard (does not overwrite `scores`;
+# avoids Lava's broken floating `isfinite` predicate and allows `-Inf32` sliding-window entries as long
+# as each row retains a finite unmasked maximum and non-zero finite sum).
+@kernel cpu=false function _lava_softmax_row_checked_kernel!(dst, scores, bad_flag, L::Int, K::Int)
+    i = @index(Global)
+    i > L && return
+    offset = K - L
+    j0 = offset + i
+    row_max = Float32(-Inf)
+    bad = UInt32(0)
+    for j in 1:K
+        if j <= j0
+            v = Float32(scores[i, j])
+            u = reinterpret(UInt32, v)
+            # Flag NaN or +Inf individually; -Inf32 (0xff800000) is valid from window masking unless whole row is -Inf32.
+            if u != 0xff800000 && (u & 0x7f800000) == 0x7f800000
+                bad = UInt32(1)
+            end
+            row_max = ifelse(v > row_max, v, row_max)
+        end
+    end
+    if (reinterpret(UInt32, row_max) & 0x7f800000) == 0x7f800000
+        bad = UInt32(1)
+    end
+    acc = Float32(0)
+    for j in 1:K
+        v = j > j0 ? Float32(-Inf) : Float32(scores[i, j])
+        e = exp(v - row_max)
+        dst[i, j] = e
+        acc += e
+    end
+    if (reinterpret(UInt32, acc) & 0x7f800000) == 0x7f800000 || acc <= Float32(0)
+        bad = UInt32(1)
+    end
+    if bad != UInt32(0)
+        bad_flag[1] = UInt32(1)
+    end
+    inv = acc == Float32(0) ? Float32(0) : (Float32(1) / acc)
+    for j in 1:K
+        dst[i, j] = dst[i, j] * inv
+    end
+end
+
+function _lava_softmax!(dst, scores; check_finite=true, sync_flag::Bool=true)
     a = _LAVA_DECODE_AUDIT
     t0 = a.enabled ? time_ns() : UInt64(0)
     if !check_finite
@@ -827,20 +926,14 @@ function _lava_softmax!(dst, scores; check_finite=true)
         return dst
     end
     s = scores.storage
+    d = dst.storage
     L, K = size(s)
-    offset = K - L
-    qi = reshape(Lava.LavaArray{Int64}(1:L), L, 1)
-    kj = reshape(Lava.LavaArray{Int64}(1:K), 1, K)
-    masked = ifelse.(kj .> (qi .+ offset), -Inf32, s)
-    rowmax = _lava_dimreduce(identity, max, masked, 2, -Inf32)
-    Gesso.Inference._all_finite(rowmax) || throw(
-        gesso_error(ERR_NUMERICAL_INSTABILITY, "softmax!: no finite unmasked maximum"),
-    )
-    e = exp.(masked .- rowmax)
-    den =
-        eltype(e) === Float32 ? _lava_softmax_rowsum64(e) :
-        _lava_dimreduce(identity, +, e, 2, 0.0f0)
-    dst.storage .= e ./ den
+    if L > 0
+        flag = sync_flag ? _lava_softmax_begin_check!() : _lava_softmax_bad_flag()
+        kern = _lava_softmax_row_checked_kernel!(KA.get_backend(s))
+        kern(d, s, flag, Int(L), Int(K); ndrange=L, workgroupsize=_LAVA_WG1)
+        sync_flag && _lava_softmax_finish_check!(flag)
+    end
     a.enabled && _lava_note_op!(:softmax, time_ns() - t0)
     return dst
 end
@@ -1475,12 +1568,22 @@ function _attention_heads!(
         end
         return attn
     end
+    check_finite = workload isa Gesso.PrefillWorkload
+    bad_flag = check_finite ? _lava_softmax_begin_check!() : nothing
     for hh in 1:n_heads
         _attention_scores_device!(LavaBackend(), sc, q, k, hh, d_head, K)
         window > 0 && _lava_window_mask!(sc, L, K, window)
-        softmax!(LavaBackend(), scores_out, scores, workload)
+        if check_finite
+            _lava_device_storage!(:softmax!, scores_out)
+            _lava_device_storage!(:softmax!, scores)
+            _lava_softmax!(scores_out, scores; check_finite=true, sync_flag=false)
+            _lava_after_op!(workload)
+        else
+            softmax!(LavaBackend(), scores_out, scores, workload)
+        end
         _attention_values_device!(LavaBackend(), attn, probs, v, hh, K)
     end
+    bad_flag !== nothing && _lava_softmax_finish_check!(bad_flag)
     return attn
 end
 
@@ -1631,13 +1734,23 @@ function _lava_to_device(tensors)
         return _to_f32(s)
     end
     # tensors in the map carry (shape, storage); blocks are NAMED TUPLES of
-    # tensors, so their fields convert field-wise
+    # tensors, so their fields convert field-wise. Memoizing by storage identity
+    # ensures looped architectures share physical device tensors across passes
+    # without duplicating VRAM.
+    seen_st = Dict{Tuple{UInt, Bool}, Any}()
+    keep_refs = Any[]
     _conv_t(t; proj::Bool=false) = begin
         hasproperty(t, :storage) || return t         # mixer tags and other metadata
         t.storage === nothing && return t            # unset storage stays unset
+        key = (objectid(t.storage), proj)
+        cached = get(seen_st, key, nothing)
+        cached !== nothing && return cached
+        push!(keep_refs, t.storage)
         st =
             proj && t isa Gesso.ProjectionWeight ? _to_proj(t.storage) : _to_f32(t.storage)
-        typeof(t)(; shape=t.shape, storage=st)
+        res = typeof(t)(; shape=t.shape, storage=st)
+        seen_st[key] = res
+        return res
     end
     # Routed expert banks stay on the host (the CUDA moe_host_experts
     # split): a GGUF slab is never dequantized to device F32 here. The host

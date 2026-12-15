@@ -68,6 +68,7 @@ using Gesso: reference_prefill, reference_generate
     include("test_mtp_draft.jl")
     include("test_dflash_taps.jl")
     include("test_dflash_draft.jl")
+    include("test_ncmq4_draft.jl")
     include("test_serve.jl")
     include("test_serve_engine.jl")
     include("test_soak.jl")
@@ -180,6 +181,7 @@ using Gesso: reference_prefill, reference_generate
     include("test_gemma4_chat.jl")
     include("test_spark_chat.jl")
     include("test_gemma4.jl")
+    include("test_nanbeige_loop.jl")
 
     # Phase 3 (§LXXVI item D): the REAL-model gate — one named skip unless
     # GESSO_SMOLLM2_DIR points at a local snapshot; it never downloads
@@ -299,8 +301,10 @@ using Gesso: reference_prefill, reference_generate
     include("test_lava_verify_window.jl")
     include("test_lava_gdn_reference.jl")
     include("test_lava_qwen4exp.jl")
+    include("test_lava_ncmq4.jl")
     include("test_lava_spark25.jl")
     include("test_lava_lfm25.jl")
+    include("test_lava_nanbeige_fast.jl")
     include("test_lava_gemma4.jl")
 
     # Phase 8 (§LXXXI item C): Lava inference — prefill + greedy generate vs

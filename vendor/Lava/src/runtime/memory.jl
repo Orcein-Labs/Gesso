@@ -386,7 +386,7 @@ AS-scratch alignment is the caller's responsibility — see
 `bda_alignment_for(ctx, scratch::Bool)`, used in `LavaArray(...; scratch=true)`.
 """
 function vk_alloc(bq::BatchQueue, nbytes::Integer;
-                  extra_usage::UInt32=UInt32(0), unified::Bool=false)
+                  extra_usage::UInt32=UInt32(0), unified::Bool=false, host_cached::Bool=false)
     # Refuse allocation on a lost device — Vulkan calls would either error or
     # (worse) succeed against a torn-down driver state and produce garbage BDAs.
     device_lost(bq.ctx::VkContext) && throw(LavaError(
@@ -403,7 +403,7 @@ function vk_alloc(bq::BatchQueue, nbytes::Integer;
     drain_deferred_frees!(bq)
     drain_deferred_as_frees!(bq)
     maybe_collect(bq.ctx::VkContext)
-    result = try_vk_alloc(bq, nbytes; extra_usage, unified)
+    result = try_vk_alloc(bq, nbytes; extra_usage, unified, host_cached)
     result isa VkManagedBuffer && return result
     quiesce_before_reclaim!(bq)
     # Reclaim any pool blocks that are now fully empty after the GC drained
@@ -414,7 +414,7 @@ function vk_alloc(bq::BatchQueue, nbytes::Integer;
     if n_blocks > 0
         @info "Lava: reclaimed empty pool blocks on OOM retry" blocks=n_blocks MiB=(bytes_freed >> 20)
     end
-    result = try_vk_alloc(bq, nbytes; extra_usage, unified)
+    result = try_vk_alloc(bq, nbytes; extra_usage, unified, host_cached)
     if result isa VkManagedBuffer
         @info "Lava: GPU allocation succeeded after GC retry" bytes=nbytes
         return result
@@ -465,7 +465,7 @@ end
 
 """Attempt GPU buffer allocation, returning an `AllocFailure` on OOM."""
 function try_vk_alloc(bq::BatchQueue, nbytes::Integer;
-                      extra_usage::UInt32=UInt32(0), unified::Bool=false)
+                      extra_usage::UInt32=UInt32(0), unified::Bool=false, host_cached::Bool=false)
     ctx = bq.ctx::VkContext
     dev = ctx.device
     nbytes = max(nbytes, 16)
@@ -489,7 +489,17 @@ function try_vk_alloc(bq::BatchQueue, nbytes::Integer;
         buf = Vulkan.Buffer(dev, nbytes, usage, Vulkan.SHARING_MODE_EXCLUSIVE, UInt32[])
         mem_reqs = Vulkan.get_buffer_memory_requirements(dev, buf)
 
-        if unified
+        if host_cached
+            preferred = Vulkan.MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                        Vulkan.MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                        Vulkan.MEMORY_PROPERTY_HOST_CACHED_BIT
+            mem_type_idx = find_memory_type_optional(ctx, mem_reqs.memory_type_bits, preferred)
+            if mem_type_idx === nothing
+                mem_type_idx = find_memory_type(ctx, mem_reqs.memory_type_bits,
+                    Vulkan.MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                    Vulkan.MEMORY_PROPERTY_HOST_COHERENT_BIT)
+            end
+        elseif unified
             preferred = Vulkan.MEMORY_PROPERTY_DEVICE_LOCAL_BIT |
                         Vulkan.MEMORY_PROPERTY_HOST_VISIBLE_BIT |
                         Vulkan.MEMORY_PROPERTY_HOST_COHERENT_BIT
@@ -512,7 +522,7 @@ function try_vk_alloc(bq::BatchQueue, nbytes::Integer;
         op = :bind_buffer_memory
         unwrap(Vulkan.bind_buffer_memory(dev, buf, memory, 0))
 
-        if unified
+        if unified || host_cached
             op = :map_memory
             mapped_ptr = Ptr{UInt8}(unwrap(Vulkan.map_memory(dev, memory, 0, nbytes)))
         end

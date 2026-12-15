@@ -205,14 +205,11 @@ function capture(f, bq::BatchQueue)
     try
         f()
         submit!(bq)                             # close and collect the trailing batch
+        reserve_arg_slabs!(bq)                  # lock (slab, offset) high-water mark BEFORE flush! rewinds pool
     finally
         bq.capturing = nothing
     end
     flush!(bq, bq.device)
-    # Everything the capture recorded lives in the arg slabs it filled; move the
-    # bump allocator past them so later recording cannot overwrite the bytes the
-    # replayed push constants point at.
-    reserve_arg_slabs!(bq)
     seq
 end
 
@@ -980,7 +977,7 @@ function submit!(bq::BatchQueue)
     batch === nothing && return nothing
     !batch.recording && return nothing
     @assert batch.bq === bq "batch.bq desync: batch was not bound to this BatchQueue"
-    Threads.atomic_add!((bq.ctx::VkContext).diag.flush_counter, 1)
+    Threads.atomic_add!((bq.ctx::VkContext).diag.submit_counter, 1)
 
     throw_if_error(bq, "vkEndCommandBuffer", Vulkan.end_command_buffer(batch.cmd_buf))
 
@@ -1295,6 +1292,7 @@ function flush!(bq::BatchQueue, device::Vulkan.Device)
         target = max(target, b.signal_value)
     end
     target == UInt64(0) && return
+    Threads.atomic_add!((bq.ctx::VkContext).diag.flush_counter, 1)
     budget = bq.flush_timeout_ns
     quantum = budget == 0 ? typemax(UInt64) : min(budget, FLUSH_WAIT_QUANTUM_NS)
     waited = UInt64(0)

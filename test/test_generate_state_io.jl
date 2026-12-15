@@ -277,3 +277,43 @@ end
     @test fp(partial) != fp(filled)
     @test fp(_FpPartial()) == fp(_FpPartial())
 end
+
+struct _FpSpyArray <: AbstractVector{Float32}
+    data::Vector{Float32}
+    copy_calls::Base.RefValue{Int}
+end
+Base.size(a::_FpSpyArray) = size(a.data)
+Base.IndexStyle(::Type{_FpSpyArray}) = IndexLinear()
+Base.getindex(a::_FpSpyArray, i::Int) = a.data[i]
+Base.getindex(::_FpSpyArray, ::AbstractVector{<:Integer}) =
+    error("forbidden vectorized_getindex on non-CPU AbstractArray")
+function Base.copyto!(dst::Array{Float32}, doffs::Integer, src::_FpSpyArray, soffs::Integer, n::Integer)
+    src.copy_calls[] += 1
+    return copyto!(dst, doffs, src.data, soffs, n)
+end
+
+@testset "model fingerprint memoizes aliased weights and avoids non-Array fancy indexing" begin
+    fp = Gesso.Inference._model_fingerprint
+    spy1 = _FpSpyArray(collect(1.0f0:128.0f0), Ref(0))
+    blk = (; w=spy1, bias=Float32[0.5f0, 1.0f0])
+    model_looped = (; blocks=[blk, blk, blk, blk])
+    h_looped = fp(model_looped)
+    @test spy1.copy_calls[] == 1
+
+    # Fresh identical aliased topology produces identical cross-process-safe fingerprint
+    spy1_clone = _FpSpyArray(collect(1.0f0:128.0f0), Ref(0))
+    blk_clone = (; w=spy1_clone, bias=Float32[0.5f0, 1.0f0])
+    @test fp((; blocks=[blk_clone, blk_clone, blk_clone, blk_clone])) == h_looped
+    @test spy1_clone.copy_calls[] == 1
+
+    # Unaliased blocks differ structurally and hash each unique copy once
+    b_a = (; w=_FpSpyArray(collect(1.0f0:128.0f0), Ref(0)), bias=Float32[0.5f0, 1.0f0])
+    b_b = (; w=_FpSpyArray(collect(1.0f0:128.0f0), Ref(0)), bias=Float32[0.5f0, 1.0f0])
+    @test fp((; blocks=[b_a, b_b, b_a, b_b])) != h_looped
+
+    # Different head-slice elements change the fingerprint
+    d_mod = collect(1.0f0:128.0f0)
+    d_mod[17] = -42.0f0
+    spy2 = _FpSpyArray(d_mod, Ref(0))
+    @test fp((; w=spy1)) != fp((; w=spy2))
+end

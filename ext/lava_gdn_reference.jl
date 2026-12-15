@@ -104,9 +104,9 @@ function _lava_gdn_reference!(
     seq, nk, dk = size(q)
     nv, dv = size(v, 2), size(v, 3)
     kb = KA.get_backend(q)
-    qn = Lava.LavaArray{Float64}(undef, seq, nv, dk)
-    kn = Lava.LavaArray{Float64}(undef, seq, nv, dk)
-    decay = Lava.LavaArray{Float32}(undef, seq, nv)
+    qn = _lq_scratch(Float64, :gdn_ref_qn, (seq, nv, dk))
+    kn = _lq_scratch(Float64, :gdn_ref_kn, (seq, nv, dk))
+    decay = _lq_scratch(Float32, :gdn_ref_decay, (seq, nv))
     n = seq * nv
     _gdn_reference_kernel(_lava_gdn_decay_reference_kernel!, kb)(decay, g, n; ndrange=n)
     _gdn_reference_kernel(_lava_gdn_qk_reference_kernel!, kb)(

@@ -263,16 +263,37 @@ function _fp_array(h::UInt64, x::AbstractArray{<:Number})
     h = _fnv!(h, codeunits(string(eltype(x))))
     h = _fnv!(h, reinterpret(UInt8, Int64[size(x)...]))
     n = length(x)
-    idx = n <= _FP_SAMPLE ? collect(1:n) : round.(Int, range(1, n; length=_FP_SAMPLE))
-    return _fnv!(h, reinterpret(UInt8, vec(Array(vec(x)[idx]))))
+    n == 0 && return h
+    if x isa Array
+        idx = n <= _FP_SAMPLE ? collect(1:n) : round.(Int, range(1, n; length=_FP_SAMPLE))
+        return _fnv!(h, reinterpret(UInt8, vec(Array(vec(x)[idx]))))
+    end
+    # Non-CPU AbstractArray (e.g. LavaArray / CuArray): download a single contiguous head
+    # slice via 5-arg `copyto!` — never `vec(x)[idx]` (avoids GPUArrays/GPUCompiler compilation).
+    k = min(64, n)
+    head = Vector{eltype(x)}(undef, k)
+    copyto!(head, 1, x, 1, k)
+    return _fnv!(h, reinterpret(UInt8, head))
 end
 
-function _fp_walk(h::UInt64, x)
+function _fp_walk(h::UInt64, x, seen::Dict{UInt, Int}=Dict{UInt, Int}())
     x === nothing && return _fnv!(h, codeunits("nothing"))
+    if x isa Union{Bool, Number, AbstractString, Symbol}
+        return _fnv!(h, codeunits(repr(x)))
+    elseif x isa Union{Function, Type}
+        return _fnv!(h, codeunits(string(typeof(x))))
+    end
+    oid = UInt(objectid(x))
+    prev = get(seen, oid, 0)
+    if prev > 0
+        return _fnv!(_fnv!(h, codeunits("#alias")), reinterpret(UInt8, Int64[prev]))
+    end
+    seen[oid] = length(seen) + 1
+
     x isa AbstractArray{<:Number} && return _fp_array(h, x)
     if x isa NamedTuple
         for (k, v) in pairs(x)
-            h = _fp_walk(_fnv!(h, codeunits(string(k))), v)
+            h = _fp_walk(_fnv!(h, codeunits(string(k))), v, seen)
         end
         return h
     elseif x isa Union{AbstractDict, AbstractSet}
@@ -286,17 +307,15 @@ function _fp_walk(h::UInt64, x)
     elseif x isa AbstractArray
         h = _fnv!(h, reinterpret(UInt8, Int64[length(x)]))
         for i in eachindex(x)
-            h = isassigned(x, i) ? _fp_walk(h, x[i]) : _fnv!(h, codeunits("#undef"))
+            h = isassigned(x, i) ? _fp_walk(h, x[i], seen) : _fnv!(h, codeunits("#undef"))
         end
         return h
-    elseif x isa Union{Bool, Number, AbstractString, Symbol}
-        return _fnv!(h, codeunits(repr(x)))
-    elseif x isa Union{Function, Type} || fieldcount(typeof(x)) == 0
+    elseif fieldcount(typeof(x)) == 0
         return _fnv!(h, codeunits(string(typeof(x))))
     end
     for f in fieldnames(typeof(x))
         h = _fnv!(h, codeunits(string(f)))
-        h = isdefined(x, f) ? _fp_walk(h, getfield(x, f)) : _fnv!(h, codeunits("#undef"))
+        h = isdefined(x, f) ? _fp_walk(h, getfield(x, f), seen) : _fnv!(h, codeunits("#undef"))
     end
     return h
 end

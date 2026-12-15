@@ -466,6 +466,70 @@ end
     )
 end
 
+# Pre-loaded <32 x i8> Q8_K activation variant of _iq3_sub_acc_x86 so 2-row
+# batched IQ3_S GEMV loads q8 once and reuses it across both weight rows.
+# Bit-exact with _iq3_sub_acc_x86.
+const _Q8K_IR_IQ3_VEC = """
+declare <32 x i8> @llvm.x86.avx2.psign.b(<32 x i8>, <32 x i8>)
+declare <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8>, <32 x i8>)
+declare <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16>, <16 x i16>)
+define <8 x i32> @entry(<8 x i32> %acc, <8 x i32> %g, <4 x i64> %s, <32 x i8> %a, i32 %ls) #0 {
+  %gb = bitcast <8 x i32> %g to <32 x i8>
+  %sb = bitcast <4 x i64> %s to <32 x i8>
+  %bs = call <32 x i8> @llvm.x86.avx2.psign.b(<32 x i8> %a, <32 x i8> %sb)
+  %p16 = call <16 x i16> @llvm.x86.avx2.pmadd.ub.sw(<32 x i8> %gb, <32 x i8> %bs)
+  %m1 = trunc i32 %ls to i16
+  %v1 = insertelement <16 x i16> poison, i16 %m1, i64 0
+  %m = shufflevector <16 x i16> %v1, <16 x i16> poison, <16 x i32> zeroinitializer
+  %p32 = call <8 x i32> @llvm.x86.avx2.pmadd.wd(<16 x i16> %p16, <16 x i16> %m)
+  %r = add <8 x i32> %acc, %p32
+  ret <8 x i32> %r
+}
+attributes #0 = { alwaysinline }
+"""
+
+const _LOAD_Q8_32_IR = """
+define <32 x i8> @entry(ptr %p) #0 {
+  %a = load <32 x i8>, ptr %p, align 1
+  ret <32 x i8> %a
+}
+attributes #0 = { alwaysinline }
+"""
+
+@inline function _load_q8_32_x86(p::Ptr{Int8})::NTuple{32, VecElement{Int8}}
+    @x86_llvmcall(
+        (_LOAD_Q8_32_IR, "entry"),
+        NTuple{32, VecElement{Int8}},
+        Tuple{Ptr{Int8}},
+        p,
+    )
+end
+
+@inline function _iq3_sub_acc_vec_x86(
+    acc::NTuple{8, VecElement{Int32}},
+    g::NTuple{8, VecElement{UInt32}},
+    s::NTuple{4, VecElement{UInt64}},
+    a::NTuple{32, VecElement{Int8}},
+    ls::Int32,
+)::NTuple{8, VecElement{Int32}}
+    @x86_llvmcall(
+        (_Q8K_IR_IQ3_VEC, "entry"),
+        NTuple{8, VecElement{Int32}},
+        Tuple{
+            NTuple{8, VecElement{Int32}},
+            NTuple{8, VecElement{UInt32}},
+            NTuple{4, VecElement{UInt64}},
+            NTuple{32, VecElement{Int8}},
+            Int32,
+        },
+        acc,
+        g,
+        s,
+        a,
+        ls,
+    )
+end
+
 # ----------------------------------------------- generic IR (every target)
 #
 # Portable sub-block primitives for aarch64. No target intrinsics: products are

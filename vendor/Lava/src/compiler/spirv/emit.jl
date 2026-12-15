@@ -6997,6 +6997,11 @@ function emit_call!(state::SPIRVEmitterState, inst::LLVM.CallInst)
             return emit_lava_subgroup!(state, inst, fn_name)
         end
 
+        # 4×8-bit packed integer dot product → SPV_KHR_integer_dot_product (Vulkan 1.3)
+        if fn_name == "_lava_sdot4" || fn_name == "_lava_udot4" || fn_name == "_lava_sudot4"
+            return emit_lava_dot4!(state, inst, fn_name)
+        end
+
         # Regular function call
         emit_direct_call!(state, inst, called)
     else
@@ -7012,6 +7017,23 @@ function emit_lava_glsl!(state::SPIRVEmitterState, inst::LLVM.CallInst, name::St
         return emit_glsl_ext_inst!(state, inst, glsl_num)
     end
     error("Unknown _lava_glsl function: $name")
+end
+
+function emit_lava_dot4!(state::SPIRVEmitterState, inst::LLVM.CallInst, fn_name::String)
+    require_extension!(state.mod, "SPV_KHR_integer_dot_product")
+    require_capability!(state.mod, Cap.DotProduct)
+    require_capability!(state.mod, Cap.DotProductInput4x8BitPacked)
+    opcode = fn_name == "_lava_sdot4" ? Op.OpSDot :
+             fn_name == "_lava_udot4" ? Op.OpUDot : Op.OpSUDot
+    ops = LLVM.operands(inst)
+    result_ty = map_type!(state.type_ctx, LLVM.value_type(inst))
+    result_id = fresh_id!(state.mod)
+    a_id = get_value_id!(state, ops[1])
+    b_id = get_value_id!(state, ops[2])
+    encode_instruction!(state.mod.functions, opcode,
+        result_ty, result_id, a_id, b_id, UInt32(0)) # 0 = PackedVectorFormat4x8Bit
+    state.value_map[inst] = result_id
+    return
 end
 
 # ---------------------------------------------------------------------------

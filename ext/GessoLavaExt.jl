@@ -197,9 +197,15 @@ include("lava_hybrid.jl")
 # qwen4exp (Flash-Next) device forward: GDN, dense gated attention, PLE and
 # hyper-connections on Lava, with host experts.
 include("lava_qwen4exp.jl")
+include("lava_dflash2_qwen4.jl")
+include("lava_ncmq4_qwen4.jl")
 
 # LFM2 / LFM2.5: the gated short convolution and the biased host MoE route.
 include("lava_lfm2.jl")
+include("lava_quant_q81.jl")
+include("lava_lfm_fast.jl")
+include("lava_nanbeige_fast.jl")
+include("lava_pld.jl")
 
 # Gemma 4: device attention, norms, RoPE and KV writes; the routed FFN runs on host.
 include("lava_gemma4.jl")

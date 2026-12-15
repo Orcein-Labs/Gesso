@@ -650,17 +650,18 @@ defaults to a particular checkpoint's shape, except `full_attention_interval`
 """
 function spec_from_gguf_kv(kv::AbstractDict; tensor_names=nothing)
     arch = String(get(kv, "general.architecture", "qwen35moe"))
-    arch in ("qwen35", "qwen35moe", "llama", "spark2_5", "qwen4exp", "deepseek41", "lfm2", "lfm2moe", "lfm3", "gemma4") || throw(
+    arch in ("qwen35", "qwen35moe", "llama", "nanbeige", "spark2_5", "qwen4exp", "deepseek41", "lfm2", "lfm2moe", "lfm3", "gemma4") || throw(
         gesso_error(
             ERR_RUNTIME,
             "spec_from_gguf_kv: unsupported general.architecture $(repr(arch)) " *
-            "(supported: qwen35 dense, qwen35moe, llama, spark2_5, qwen4exp, deepseek41, lfm2, lfm2moe, lfm3, gemma4)";
+            "(supported: qwen35 dense, qwen35moe, llama, nanbeige, spark2_5, qwen4exp, deepseek41, lfm2, lfm2moe, lfm3, gemma4)";
             reason=:unsupported_architecture,
             architecture=arch,
         ),
     )
     arch == "gemma4" && return _spec_from_gguf_gemma4(kv, tensor_names)
     arch == "llama" && return _spec_from_gguf_llama(kv, tensor_names)
+    arch == "nanbeige" && return _spec_from_gguf_nanbeige(kv, tensor_names)
     arch == "spark2_5" && return _spec_from_gguf_spark(kv, tensor_names)
     arch == "qwen4exp" && return _spec_from_gguf_qwen4exp(kv, tensor_names)
     arch == "deepseek41" && return _spec_from_gguf_deepseek41(kv, tensor_names)
@@ -865,6 +866,64 @@ function _spec_from_gguf_llama(kv::AbstractDict, tensor_names)
 end
 
 """
+`nanbeige` GGUF spec (Nanbeige4.2-3B / Nanbeige4.3-3B looped transformer).
+Runs `block_count` physical Llama-style RMSNorm + SwiGLU + GQA layers
+sequentially `num_loops` times with independent per-pass KV cache slots
+(`num_layers = block_count * num_loops`), Llama-permuted NORMAL RoPE (`interleaved=true`),
+and optional intermediate loop normalization (`!skip_loop_final_norm`).
+"""
+function _spec_from_gguf_nanbeige(kv::AbstractDict, tensor_names)
+    p(key, default=nothing) = get(kv, "nanbeige.$key", default)
+    req(key) =
+        (v=p(key); v === nothing ? throw(_missing_metadata("nanbeige.$key")) : v)
+    hidden = Int(req("embedding_length"))
+    n_heads = Int(req("attention.head_count"))
+    head_dim = Int(p("attention.key_length", p("attention.head_dim", 0)))
+    block_count = Int(req("block_count"))
+    n_loops = Int(p("num_loops", 1))
+    n_loops >= 1 || error("spec_from_gguf_kv: nanbeige.num_loops must be >= 1 (got $n_loops)")
+    skip_norm = Bool(p("skip_loop_final_norm", false))
+    toks = get(kv, "tokenizer.ggml.tokens", nothing)
+    vocab =
+        toks isa Integer ? Int(toks) :
+        toks === nothing ? Int(p("vocab_size", 0)) : length(toks)
+    vocab > 0 || throw(_missing_metadata("tokenizer.ggml.tokens"))
+    scaling = String(p("rope.scaling.type", "none"))
+    (kind, factor) = if scaling in ("none", "")
+        (:none, 1.0)
+    elseif scaling == "linear"
+        (:linear, Float64(req("rope.scaling.factor")))
+    else
+        throw(LoweringNotImplemented(:rope_scaling, :nanbeige))
+    end
+    rdim_raw = Int(p("rope.dimension_count", 0))
+    eff_hd = head_dim > 0 ? head_dim : div(hidden, n_heads)
+    rdim = rdim_raw == eff_hd ? 0 : rdim_raw
+    tied = tensor_names !== nothing && !("output.weight" in tensor_names)
+    return ArchitectureSpec(;
+        family=:nanbeige,
+        hidden_size=hidden,
+        num_layers=block_count * n_loops,
+        n_heads,
+        n_kv_heads=Int(p("attention.head_count_kv", n_heads)),
+        vocab_size=vocab,
+        intermediate_size=Int(req("feed_forward_length")),
+        head_dim=head_dim > 0 ? head_dim : nothing,
+        rope=RoPEPolicy(;
+            theta=Float64(p("rope.freq_base", 10000.0)),
+            kind,
+            factor,
+            rotary_dim=rdim,
+            interleaved=true,
+        ),
+        tie_word_embeddings=tied,
+        rms_norm_eps=Float64(p("attention.layer_norm_rms_epsilon", 1e-5)),
+        num_loops=n_loops,
+        skip_loop_final_norm=skip_norm,
+    )
+end
+
+"""
 `spark2_5` GGUF spec (Spark-X2.6). Dense GQA attention with a fused Q|K|V
 tensor, one sigmoid output gate per head, and a GELU-gated FFN. Layers follow
 `attention.sliding_window_pattern` (true = windowed). Windowed layers rotate
@@ -1049,7 +1108,8 @@ function _required_gguf_names(pmap::FamilyParamMap, spec::ArchitectureSpec)
     pmap.final_norm_external !== nothing && push!(names, pmap.final_norm_external)
     pmap.lm_head_external !== nothing && push!(names, pmap.lm_head_external)
     pmap.rope_freqs_external !== nothing && push!(names, pmap.rope_freqs_external)
-    for i in 0:(spec.num_layers-1)
+    n_phys = physical_layers(spec)
+    for i in 0:(n_phys-1)
         refs = _layer_param_refs(pmap, spec, i)
         for ref in refs
             push!(names, external_name(pmap, ref, i))
@@ -1261,7 +1321,7 @@ _gguf_param_map(spec::ArchitectureSpec) =
     error("qwen4exp GGUFs do not load through the generic block runner; use load_qwen4exp") :
     spec.family === :deepseek41 ?
     error("deepseek41 GGUFs do not load through the generic block runner; use load_deepseek41") :
-    spec.family === :llama ? gguf_param_map(LlamaAdapter(), spec) :
+    spec.family === :llama || spec.family === :nanbeige ? gguf_param_map(LlamaAdapter(), spec) :
     spec.family === :spark2_5 ? _gguf_spark_param_map(spec) :
     spec.family in (:lfm2, :lfm2moe, :lfm3) ? _gguf_lfm_param_map(spec) :
     spec.family === :gemma4 ? _gguf_gemma4_param_map(spec) :
@@ -1350,7 +1410,58 @@ function load_gguf(path::AbstractString; T::Type=Float32, verbose::Bool=false)
         verbose && i % 50 == 0 && @info "load_gguf" i nreq name
         by[name] = _materialize_gguf_tensor(hdr, info_by[name], spec, T)
     end
-    bound = materialize_architecture(spec, pmap, by)
+    bound = if spec.num_loops > 1
+        n_phys = physical_layers(spec)
+        phys_spec = ArchitectureSpec(;
+            family=spec.family,
+            hidden_size=spec.hidden_size,
+            num_layers=n_phys,
+            n_heads=spec.n_heads,
+            n_kv_heads=spec.n_kv_heads,
+            head_dim=spec.head_dim,
+            vocab_size=spec.vocab_size,
+            intermediate_size=spec.intermediate_size,
+            norm_kind=spec.norm_kind,
+            activation_kind=spec.activation_kind,
+            rope=spec.rope,
+            tie_word_embeddings=spec.tie_word_embeddings,
+            attention_bias=spec.attention_bias,
+            mlp_bias=spec.mlp_bias,
+            sliding_window=spec.sliding_window,
+            features=spec.features,
+            mixer=spec.mixer,
+            rms_norm_eps=spec.rms_norm_eps,
+            moe=spec.moe,
+            swa_layers=isempty(spec.swa_layers) ? Bool[] : spec.swa_layers[1:n_phys],
+            rope_swa=spec.rope_swa,
+            head_dim_swa=spec.head_dim_swa,
+            layer_kv_heads=isempty(spec.layer_kv_heads) ? Int[] : spec.layer_kv_heads[1:n_phys],
+            embedding_scale=spec.embedding_scale,
+            final_logit_softcap=spec.final_logit_softcap,
+        )
+        b_phys = materialize_architecture(phys_spec, pmap, by)
+        phys_blocks = b_phys.blocks
+        first_b = merge(phys_blocks[1], (loop_end_rms=false,))
+        expanded = Vector{typeof(first_b)}(undef, spec.num_layers)
+        for lp in 1:spec.num_loops
+            inter_loop = (lp < spec.num_loops) && !spec.skip_loop_final_norm
+            for k in 1:n_phys
+                bi = (lp - 1) * n_phys + k
+                expanded[bi] = merge(phys_blocks[k], (loop_end_rms=(inter_loop && k == n_phys),))
+            end
+        end
+        (
+            embedding=b_phys.embedding,
+            blocks=expanded,
+            lm_head=b_phys.lm_head,
+            final_rms=b_phys.final_rms,
+            rope=b_phys.rope,
+            bindings=b_phys.bindings,
+            spec=spec,
+        )
+    else
+        materialize_architecture(spec, pmap, by)
+    end
     model = spec_to_model(spec)
     tensors = (
         embedding=bound.embedding,

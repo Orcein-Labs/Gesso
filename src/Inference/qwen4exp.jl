@@ -156,7 +156,7 @@ function _q4x_load(m::Qwen4expModel, name::String)
     # The hyper-connection inject weights are (n_hc, n_embd * n_hc): too few
     # rows for the quant GEMV to pay off, so they widen to F32 (exact for BF16),
     # stored input-major so each output row is one contiguous run.
-    endswith(name, "_inject.weight") &&
+    endswith(name, "_inject.weight") && !endswith(name, "_down_inject.weight") &&
         return transpose(Matrix{Float32}(permutedims(_gguf_array(h, t))))
     (t.ggml_type == GGML_TYPE_F32 || endswith(name, "ffn_gate_inp.weight")) &&
         return _gguf_array(h, t)
@@ -510,8 +510,17 @@ function _q4x_hc_mix(m::Qwen4expModel, x, pre::String, inject::Bool, own::Bool)
     # (a fresh 20 MB matrix costs more in page faults and GC than the math).
     xn = _q4x_group_rms!(_q4x_buf(m, "scratch:hc_xn", T, size(x, 2), own), x, NE,
         _q4x_w(m, pre * "_norm.weight"), cfg.eps)
+    dn_inj = pre * "_down_inject.weight"
     dn, up = pre * "_down.weight", pre * "_up.weight"
-    lo = _q4x_mm!(_q4x_buf(m, "scratch:hc_lo", T, _q4x_rows_out(m, dn), own), m, xn, dn)
+    if inject && haskey(m.index, dn_inj)
+        di = _q4x_mm(m, xn, dn_inj)
+        n_lo = size(di, 2) - HC
+        lo = Matrix{Float32}(view(di, :, 1:n_lo))
+        inj = Matrix{Float32}(view(di, :, (n_lo + 1):size(di, 2)))
+    else
+        lo = _q4x_mm!(_q4x_buf(m, "scratch:hc_lo", T, _q4x_rows_out(m, dn), own), m, xn, dn)
+        inj = inject ? _q4x_mm(m, xn, pre * "_inject.weight") : nothing
+    end
     lo .= _q4x_silu.(lo ./ HC)
     gate = _q4x_mm!(_q4x_buf(m, "scratch:hc_gate", T, _q4x_rows_out(m, up), own), m, lo, up)
     # Stream s of a (T, n_hc * n_embd) matrix is the contiguous span
@@ -522,7 +531,7 @@ function _q4x_hc_mix(m::Qwen4expModel, x, pre::String, inject::Bool, own::Bool)
     _q4x_par_ranges(TN, _q4x_nchunks(TN, TN * HC)) do k0, k1
         _q4x_hc_mix_range!(mixed, xn, gate, TN, HC, k0, k1)
     end
-    return mixed, inject ? _q4x_mm(m, xn, pre * "_inject.weight") : nothing
+    return mixed, inj
 end
 
 function _q4x_hc_mix_range!(mixed::Matrix{Float32}, xn::Matrix{Float32}, gate::Matrix{Float32}, TN::Int, HC::Int, k0::Int, k1::Int)
@@ -594,12 +603,25 @@ function _q4x_gdn(m::Qwen4expModel, st::Qwen4expState, il::Int, x, taps, own::Bo
     xf = x isa Matrix{Float32} ? x : Matrix{Float32}(x)
     # qkv, z, the conv buffers, o and fo never leave this call (taps aside),
     # so they live in reused buffers; out is returned and stays fresh.
-    nqkv = _q4x_rows_out(m, p * "attn_qkv.weight")
-    qkv = _q4x_mm!(_q4x_buf(m, "scratch:gdn_qkv", T, nqkv, own), m, xf, p * "attn_qkv.weight")
-    z = _q4x_mm!(_q4x_buf(m, "scratch:gdn_z", T, _q4x_rows_out(m, p * "attn_gate.weight"), own),
-        m, xf, p * "attn_gate.weight")
-    beta = _q4x_sigm.(_q4x_mm(m, x, p * "ssm_beta.weight"))
-    alpha = _q4x_mm(m, x, p * "ssm_alpha.weight")
+    if haskey(m.index, p * "attn_qkv_gate.weight")
+        nqkv = 2 * nk * dk + nv * dv
+        qg = _q4x_mm(m, xf, p * "attn_qkv_gate.weight")
+        qkv = Matrix{Float32}(view(qg, :, 1:nqkv))
+        z = Matrix{Float32}(view(qg, :, (nqkv + 1):size(qg, 2)))
+    else
+        nqkv = _q4x_rows_out(m, p * "attn_qkv.weight")
+        qkv = _q4x_mm!(_q4x_buf(m, "scratch:gdn_qkv", T, nqkv, own), m, xf, p * "attn_qkv.weight")
+        z = _q4x_mm!(_q4x_buf(m, "scratch:gdn_z", T, _q4x_rows_out(m, p * "attn_gate.weight"), own),
+            m, xf, p * "attn_gate.weight")
+    end
+    if haskey(m.index, p * "ssm_beta_alpha.weight")
+        ba = _q4x_mm(m, x, p * "ssm_beta_alpha.weight")
+        beta = _q4x_sigm.(Matrix{Float32}(view(ba, :, 1:nv)))
+        alpha = Matrix{Float32}(view(ba, :, (nv + 1):(2 * nv)))
+    else
+        beta = _q4x_sigm.(_q4x_mm(m, x, p * "ssm_beta.weight"))
+        alpha = _q4x_mm(m, x, p * "ssm_alpha.weight")
+    end
     sp = _q4x_softplus.(alpha .+ transpose(_q4x_w(m, p * "ssm_dt.bias")))
     g = sp .* transpose(_q4x_w(m, p * "ssm_a"))
     k = cfg.conv_kernel

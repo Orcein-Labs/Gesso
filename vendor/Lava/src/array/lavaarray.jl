@@ -41,7 +41,8 @@ function LavaArray{T,N}(::UndefInitializer, dims::NTuple{N,Int};
                         bq::BatchQueue=vk_context().default_bq,
                         extra_usage::UInt32=UInt32(0),
                         scratch::Bool=false,
-                        unified::Bool=false) where {T,N}
+                        unified::Bool=false,
+                        host_cached::Bool=false) where {T,N}
     ctx = bq.ctx::VkContext
     nbytes = prod(dims) * sizeof(T)
 
@@ -53,13 +54,13 @@ function LavaArray{T,N}(::UndefInitializer, dims::NTuple{N,Int};
     align = bda_alignment_for(ctx, scratch)
     slack = align > 1 ? Int(align) - 1 : 0
 
-    # Non-default usage (index buffer, AS input/storage, scratch, etc.) or
-    # BAR-mapped (unified) memory bypasses the pool since those buffers need
-    # specific flags at VkBuffer/DeviceMemory creation time.
-    use_pool = extra_usage == UInt32(0) && !scratch && !unified
+    # Non-default usage (index buffer, AS input/storage, scratch, etc.),
+    # BAR-mapped (unified), or HOST_CACHED memory bypasses the pool since
+    # those buffers need specific flags at VkBuffer/DeviceMemory creation time.
+    use_pool = extra_usage == UInt32(0) && !scratch && !unified && !host_cached
     managed_buf = use_pool ?
         pool_alloc(bq, max(nbytes + slack, 16)) :
-        vk_alloc(bq, max(nbytes + slack, 16); extra_usage, unified)
+        vk_alloc(bq, max(nbytes + slack, 16); extra_usage, unified, host_cached)
 
     byte_offset = 0
     if align > UInt64(1)

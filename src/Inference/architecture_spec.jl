@@ -246,7 +246,11 @@ struct ArchitectureSpec
     layer_kv_heads::Vector{Int}
     embedding_scale::Float64
     final_logit_softcap::Float64
+    num_loops::Int
+    skip_loop_final_norm::Bool
 end
+
+physical_layers(spec::ArchitectureSpec) = div(spec.num_layers, max(1, spec.num_loops))
 
 function layer_mixer(spec::ArchitectureSpec, layer0::Integer)
     spec.mixer === nothing && return :full_attention
@@ -282,6 +286,8 @@ function ArchitectureSpec(;
     layer_kv_heads::AbstractVector{<:Integer}=Int[],
     embedding_scale::Real=1.0,
     final_logit_softcap::Real=0.0,
+    num_loops::Integer=1,
+    skip_loop_final_norm::Bool=true,
 )
     hidden_size > 0 || error("ArchitectureSpec: hidden_size must be positive")
     num_layers > 0 || error("ArchitectureSpec: num_layers must be positive")
@@ -334,6 +340,10 @@ function ArchitectureSpec(;
     feats = Set{Symbol}(features)
     moe === nothing || moe.dense_lead < num_layers || error("ArchitectureSpec: no routed layer after dense_lead")
     moe !== nothing && push!(feats, :moe)
+    nloops = Int(num_loops)
+    nloops >= 1 || error("ArchitectureSpec: num_loops must be >= 1 (got $nloops)")
+    num_layers % nloops == 0 ||
+        error("ArchitectureSpec: num_layers $num_layers must be divisible by num_loops $nloops")
     return ArchitectureSpec(
         family,
         Int(hidden_size),
@@ -360,6 +370,8 @@ function ArchitectureSpec(;
         collect(Int, layer_kv_heads),
         Float64(embedding_scale),
         Float64(final_logit_softcap),
+        nloops,
+        skip_loop_final_norm,
     )
 end
 

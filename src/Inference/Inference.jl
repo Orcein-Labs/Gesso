@@ -361,6 +361,7 @@ function reference_prefill(
         _ffn_block!(cpu, down, gate, up, act, normed2, bt, wl, zeros_like)
         _sandwich_post!(cpu, down, bt, :ffn_post_rms, wl, eps, zeros_like)
         h.storage .+= down.storage              # residual
+        _maybe_loop_end_rms!(cpu, h, normed2, bt, tensors, wl, eps)
     end
 
     # Llama applies a final RMSNorm before the head (§LXXVI); toy2 has none
@@ -2547,6 +2548,7 @@ function _reference_generate(
                 _ffn_block!(cpu, down, gate, up, act, normed2, bt, wp, block_tmp)
                 _sandwich_post!(cpu, down, bt, :ffn_post_rms, wp, eps, block_tmp)
                 hp.storage .+= down.storage
+                _maybe_loop_end_rms!(cpu, hp, normed2, bt, tensors, wp, eps)
                 _arena_release!(block_tmp)
             end
             # every pass, not only the last: a stride checkpoint copies h at its boundary
@@ -3267,6 +3269,15 @@ function _attn_merge_gate!(bt, bufs, cpu, n_heads::Int, d_head::Int)
     return bufs.merged
 end
 
+@inline function _maybe_loop_end_rms!(cpu, hp, scratch, bt, tensors, wl, eps)
+    if haskey(bt, :loop_end_rms) && bt.loop_end_rms &&
+       haskey(tensors, :final_rms) && tensors.final_rms !== nothing
+        rmsnorm!(cpu, scratch, hp, tensors.final_rms, wl; eps)
+        copyto!(hp.storage, scratch.storage)
+    end
+    return nothing
+end
+
 # FFN half of one decode block: residual add of the mixer output `bufs.sub`, the
 # FFN norm, the gated FFN, and the second residual add. Leaves the block's output
 # in `bufs.hp`.
@@ -3412,6 +3423,7 @@ function _decode_step!(
         end
         t1 = time_ns()
         _decode_ffn_block!(bt, bufs, cpu, wl, zeros_like; eps)
+        _maybe_loop_end_rms!(cpu, hp, bufs.normed2, bt, tensors, wl, eps)
         _T_FFN_NS[] += time_ns() - t1
     end
     # write the new hidden state into its row slot — storage CONTENT, not a
@@ -3489,6 +3501,7 @@ include("verify_window.jl")        # speculative verify window: layer-major rows
 include("shortlist_head.jl")       # zero-alloc Int8 shortlist lm_head for drafters
 include("mtp_draft.jl")           # MTP (nextn) draft head over the target's hidden rows
 include("dflash_draft.jl")        # DFlash2 block drafter over the target's tapped residual rows
+include("ncmq4_draft.jl")         # NCMQ4-S1 dense tied-loop drafter + ShortlistHead over taps
 include("tokenizer_protocol.jl")   # Pass C: the tokenizer PROTOCOL
 include("gguf_tokenizer.jl")       # GGUF tokenizer section: qwen35 BPE, streaming decode
 include("chat_template.jl")         # Qwen3.5 XML chat template renderer (no Jinja)

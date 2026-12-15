@@ -151,6 +151,382 @@ _moe_host_nchunks(total::Int) = _qgemv_nchunks(total)
 Top-k SwiGLU for one token on the host. Takes the batched Q8_K path when every
 slab has a Q8_K kernel, and the per-expert `_moe_host_experts!` otherwise.
 """
+# Block size for `_moe_host_f32_ok` (every type `_ggml_dequant!` decodes).
+@inline function _moe_f32_block_values(t::Int32)
+    (t == GGML_TYPE_F32 || t == GGML_TYPE_F16 || t == GGML_TYPE_BF16) && return 1
+    (t == GGML_TYPE_IQ4_NL || t == GGML_TYPE_Q5_1 || t == GGML_TYPE_Q4_0 ||
+     t == GGML_TYPE_Q4_1 || t == GGML_TYPE_Q5_0 || t == GGML_TYPE_Q8_0) && return 32
+    t == GGML_TYPE_Q2_0 && return 64
+    return QK_K
+end
+
+function _moe_host_f32_ok(
+    gate_s::GgufQuantSlice,
+    up_s::GgufQuantSlice,
+    down_s::GgufQuantSlice,
+    h::Int,
+    ff::Int,
+)
+    return h % _moe_f32_block_values(gate_s.ggml_type) == 0 &&
+           h % _moe_f32_block_values(up_s.ggml_type) == 0 &&
+           ff % _moe_f32_block_values(down_s.ggml_type) == 0 &&
+           gate_s.ne0 == h &&
+           gate_s.ne1 == ff &&
+           up_s.ne0 == h &&
+           up_s.ne1 == ff &&
+           down_s.ne0 == ff &&
+           down_s.ne1 == h
+end
+
+# Fused Float32-activation GEMV kernels for the IQ2/IQ3/IQ1_M types whose
+# `_qgemv_bytes!` path quantizes activations to Q8_K. Matching `_iqs_dequant_row!`
+# weights against Float32 `x` avoids Q8_K rounding discontinuities on hot-expert misses.
+function _qgemv_iq2_xxs!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32,
+)
+    nb = div(ne0, QK_K)
+    bsz = 66
+    cs = nb * bsz
+    @inbounds for j in 1:ne1
+        acc = zero(Float32)
+        col = (j - 1) * cs
+        for ib in 0:(nb-1)
+            b = col + ib * bsz
+            d = _ld_f16(q, b)
+            xoff = ib * QK_K
+            for ib32 in 0:7
+                qb = b + 2 + 8 * ib32
+                aux = _ld_u32(q, qb + 4)
+                db = d * (0.5f0 + Float32(aux >> 28)) * 0.25f0
+                for l in 0:3
+                    grid = IQ2XXS_GRID[Int(_ld_u8(q, qb + l))+1]
+                    signs = KSIGNS_IQ2XS[Int((aux>>(7*l))&0x7f)+1]
+                    base = xoff + 32 * ib32 + 8 * l
+                    for t in 0:7
+                        g = Float32((grid >> (8 * t)) & 0xff)
+                        sgn = (signs & KMASK_IQ2XS[t+1]) != 0x00 ? -1.0f0 : 1.0f0
+                        acc += db * g * sgn * x[base+t+1]
+                    end
+                end
+            end
+        end
+        y[j] = alpha * acc + (beta == 0.0f0 ? 0.0f0 : beta * y[j])
+    end
+    return y
+end
+
+function _qgemv_iq2_s!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32,
+)
+    nb = div(ne0, QK_K)
+    bsz = 82
+    cs = nb * bsz
+    @inbounds for j in 1:ne1
+        acc = zero(Float32)
+        col = (j - 1) * cs
+        for ib in 0:(nb-1)
+            b = col + ib * bsz
+            d = _ld_f16(q, b)
+            xoff = ib * QK_K
+            for ib32 in 0:7
+                sc = _ld_u8(q, b + 74 + ib32)
+                db1 = d * (0.5f0 + Float32(sc & 0x0f)) * 0.25f0
+                db2 = d * (0.5f0 + Float32(sc >> 4)) * 0.25f0
+                qh = Int(_ld_u8(q, b + 66 + ib32))
+                for l in 0:3
+                    dl = l < 2 ? db1 : db2
+                    gi = Int(_ld_u8(q, b + 2 + 4 * ib32 + l)) | ((qh << (8 - 2 * l)) & 0x300)
+                    grid = IQ2S_GRID[gi+1]
+                    sb = _ld_u8(q, b + 34 + 4 * ib32 + l)
+                    base = xoff + 32 * ib32 + 8 * l
+                    for t in 0:7
+                        g = Float32((grid >> (8 * t)) & 0xff)
+                        sgn = (sb & KMASK_IQ2XS[t+1]) != 0x00 ? -1.0f0 : 1.0f0
+                        acc += dl * g * sgn * x[base+t+1]
+                    end
+                end
+            end
+        end
+        y[j] = alpha * acc + (beta == 0.0f0 ? 0.0f0 : beta * y[j])
+    end
+    return y
+end
+
+function _qgemv_iq3_s!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32,
+)
+    nb = div(ne0, QK_K)
+    bsz = 110
+    cs = nb * bsz
+    @inbounds for j in 1:ne1
+        acc = zero(Float32)
+        col = (j - 1) * cs
+        for ib in 0:(nb-1)
+            b = col + ib * bsz
+            d = _ld_f16(q, b)
+            xoff = ib * QK_K
+            for m in 0:3
+                scb = _ld_u8(q, b + 106 + m)
+                for half in 0:1
+                    k = 2 * m + half
+                    db = d * Float32(1 + 2 * ((scb >> (4 * half)) & 0x0f))
+                    qh = Int(_ld_u8(q, b + 66 + k))
+                    for l in 0:3
+                        i1 = Int(_ld_u8(q, b + 2 + 8 * k + 2 * l)) | ((qh << (8 - 2 * l)) & 256)
+                        i2 = Int(_ld_u8(q, b + 2 + 8 * k + 2 * l + 1)) | ((qh << (7 - 2 * l)) & 256)
+                        g1 = IQ3S_GRID[i1+1]
+                        g2 = IQ3S_GRID[i2+1]
+                        sb = _ld_u8(q, b + 74 + 4 * k + l)
+                        base = xoff + 32 * k + 8 * l
+                        for t in 0:3
+                            s1 = (sb & KMASK_IQ2XS[t+1]) != 0x00 ? -1.0f0 : 1.0f0
+                            s2 = (sb & KMASK_IQ2XS[t+5]) != 0x00 ? -1.0f0 : 1.0f0
+                            acc += db * Float32((g1 >> (8 * t)) & 0xff) * s1 * x[base+t+1]
+                            acc += db * Float32((g2 >> (8 * t)) & 0xff) * s2 * x[base+t+5]
+                        end
+                    end
+                end
+            end
+        end
+        y[j] = alpha * acc + (beta == 0.0f0 ? 0.0f0 : beta * y[j])
+    end
+    return y
+end
+
+function _qgemv_iq1_m!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32,
+)
+    nb = div(ne0, QK_K)
+    bsz = 56
+    cs = nb * bsz
+    @inbounds for j in 1:ne1
+        acc = zero(Float32)
+        col = (j - 1) * cs
+        for ib in 0:(nb-1)
+            b = col + ib * bsz
+            dsc = Float32(
+                reinterpret(
+                    Float16,
+                    _iq1m_scale_bits(
+                        _ld_u16(q, b + 48),
+                        _ld_u16(q, b + 50),
+                        _ld_u16(q, b + 52),
+                        _ld_u16(q, b + 54),
+                    ),
+                ),
+            )
+            xoff = ib * QK_K
+            for s in 0:7
+                scw = Int(_ld_u16(q, b + 48 + 2 * (s >> 1)))
+                dl1 = dsc * Float32(2 * ((scw >> (6 * (s & 1))) & 0x7) + 1)
+                dl2 = dsc * Float32(2 * ((scw >> (6 * (s & 1) + 3)) & 0x7) + 1)
+                qh0 = Int(_ld_u8(q, b + 32 + 2 * s))
+                qh1 = Int(_ld_u8(q, b + 33 + 2 * s))
+                for l in 0:3
+                    qhv = l < 2 ? qh0 : qh1
+                    idx = Int(_ld_u8(q, b + 4 * s + l)) | ((qhv << (8 - 4 * (l & 1))) & 0x700)
+                    grid = IQ1S_GRID[idx+1]
+                    delta = (qhv & (iseven(l) ? 0x08 : 0x80)) != 0 ? -0.125f0 : 0.125f0
+                    dl = l < 2 ? dl1 : dl2
+                    base = xoff + 32 * s + 8 * l
+                    for t in 0:7
+                        gv = Float32(reinterpret(Int8, UInt8((grid >> (8 * t)) & 0xff)))
+                        acc += dl * (gv + delta) * x[base+t+1]
+                    end
+                end
+            end
+        end
+        y[j] = alpha * acc + (beta == 0.0f0 ? 0.0f0 : beta * y[j])
+    end
+    return y
+end
+
+const _MOE_F32_ROWBUFS = Vector{Float32}[]
+const _MOE_F32_ROWBUFS_LOCK = ReentrantLock()
+
+function _moe_f32_rowbufs(nc::Int, len::Int)
+    return lock(_MOE_F32_ROWBUFS_LOCK) do
+        while length(_MOE_F32_ROWBUFS) < nc
+            push!(_MOE_F32_ROWBUFS, Float32[])
+        end
+        for c in 1:nc
+            length(_MOE_F32_ROWBUFS[c]) < len && resize!(_MOE_F32_ROWBUFS[c], len)
+        end
+        _MOE_F32_ROWBUFS
+    end
+end
+
+function _qgemv_f32act_bytes!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ggml_type::Int32,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32,
+    rowbuf::Vector{Float32},
+)
+    length(y) == ne1 || error("qgemv_f32: y length $(length(y)) ≠ ne1 $ne1")
+    length(x) == ne0 || error("qgemv_f32: x length $(length(x)) ≠ ne0 $ne0")
+    if ggml_type == GGML_TYPE_F32
+        return _qgemv_f32!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ2_XS
+        return _qgemv_iq2_xs!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ3_XXS
+        return _qgemv_iq3_xxs!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ4_XS
+        return _qgemv_iq4_xs!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ4_NL
+        return _qgemv_iq4_nl!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_Q5_1
+        return _qgemv_q5_1!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ2_XXS
+        return _qgemv_iq2_xxs!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ2_S
+        return _qgemv_iq2_s!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ3_S
+        return _qgemv_iq3_s!(y, x, q, ne0, ne1, alpha, beta)
+    elseif ggml_type == GGML_TYPE_IQ1_M
+        return _qgemv_iq1_m!(y, x, q, ne0, ne1, alpha, beta)
+    end
+    rb = _qrow_bytes(ggml_type, ne0)
+    rv = view(rowbuf, 1:ne0)
+    @inbounds for j in 1:ne1
+        _ggml_dequant!(rv, q, (j - 1) * rb, ggml_type, ne0)
+        acc = zero(Float32)
+        @simd for i in 1:ne0
+            acc += rv[i] * x[i]
+        end
+        y[j] = alpha * acc + (beta == 0.0f0 ? 0.0f0 : beta * y[j])
+    end
+    return y
+end
+
+const _EMPTY_F32_ROW = Float32[]
+
+struct _MoeF32ActChunk{Y <: AbstractVector{Float32}, X <: AbstractVector{Float32}, Q}
+    y::Y
+    x::X
+    q::Q
+    ggml_type::Int32
+    ne0::Int
+    ne1::Int
+    alpha::Float32
+    beta::Float32
+    nc::Int
+    rb::Int
+    nq::Int
+    needs_buf::Bool
+    bufs::Vector{Vector{Float32}}
+end
+
+function (g::_MoeF32ActChunk)(c::Int)
+    j0 = div((c - 1) * g.ne1, g.nc) + 1
+    j1 = div(c * g.ne1, g.nc)
+    qc = view(g.q, ((j0-1)*g.rb+1):g.nq)
+    rowbuf = g.needs_buf ? g.bufs[c] : _EMPTY_F32_ROW
+    _qgemv_f32act_bytes!(view(g.y, j0:j1), g.x, qc, g.ggml_type, g.ne0, j1 - j0 + 1, g.alpha, g.beta, rowbuf)
+    return nothing
+end
+
+function _qgemv_f32act_threaded!(
+    y::AbstractVector{Float32},
+    x::AbstractVector{Float32},
+    q,
+    ggml_type::Int32,
+    ne0::Int,
+    ne1::Int,
+    alpha::Float32,
+    beta::Float32;
+    nchunks::Int=_qgemv_nchunks(ne1),
+)
+    nc = clamp(nchunks, 1, ne1)
+    rb = _qrow_bytes(ggml_type, ne0)
+    nq = length(q)
+    needs_buf = !(ggml_type in (
+        GGML_TYPE_F32, GGML_TYPE_IQ2_XS, GGML_TYPE_IQ3_XXS, GGML_TYPE_IQ4_XS,
+        GGML_TYPE_IQ4_NL, GGML_TYPE_Q5_1, GGML_TYPE_IQ2_XXS, GGML_TYPE_IQ2_S,
+        GGML_TYPE_IQ3_S, GGML_TYPE_IQ1_M,
+    ))
+    bufs = needs_buf ? _moe_f32_rowbufs(nc, ne0) : _MOE_F32_ROWBUFS
+    _run_row_chunks!(
+        _MoeF32ActChunk(y, x, q, ggml_type, ne0, ne1, alpha, beta, nc, rb, nq, needs_buf, bufs),
+        nc, ne1 * ne0,
+    )
+    return y
+end
+
+"""
+    _moe_host_experts_f32!(yrow, xf, order, weights, n_used, gate_s, up_s, down_s) -> yrow
+
+Top-k SwiGLU for one token on the host using Float32 activations (no Q8_K
+activation quantization), matching the GPU hot-expert dequantized precision.
+"""
+function _moe_host_experts_f32!(
+    yrow::AbstractVector{Float32},
+    xf::AbstractVector{Float32},
+    order,
+    weights,
+    n_used::Int,
+    gate_s::GgufQuantSlice,
+    up_s::GgufQuantSlice,
+    down_s::GgufQuantSlice,
+)
+    h = length(yrow)
+    ff = gate_s.ne1
+    scr = _moe_host_scratch(h, ff, n_used)
+    gacc, uacc, hact, ybuf = scr.gacc, scr.uacc, scr.hact, scr.ybuf
+    fill!(yrow, 0.0f0)
+    for k in 1:n_used
+        e = order[k]
+        w = weights[k]
+        _qgemv_f32act_threaded!(
+            gacc, xf, _quant_expert_bytes(gate_s, e), gate_s.ggml_type,
+            gate_s.ne0, gate_s.ne1, 1.0f0, 0.0f0,
+        )
+        _qgemv_f32act_threaded!(
+            uacc, xf, _quant_expert_bytes(up_s, e), up_s.ggml_type,
+            up_s.ne0, up_s.ne1, 1.0f0, 0.0f0,
+        )
+        @inbounds for j in 1:ff
+            hact[j] = _cpu_silu(gacc[j]) * uacc[j]
+        end
+        _qgemv_f32act_threaded!(
+            ybuf, hact, _quant_expert_bytes(down_s, e), down_s.ggml_type,
+            down_s.ne0, down_s.ne1, w, 0.0f0,
+        )
+        @inbounds for i in 1:h
+            yrow[i] += ybuf[i]
+        end
+    end
+    return yrow
+end
+
 function _moe_host_experts_auto!(
     yrow::AbstractVector{Float32},
     xf::AbstractVector{Float32},
@@ -293,6 +669,8 @@ function (g::_MoeGateUpChunk)(c::Int)
         col = s + 1
         if _moe_k1_prep(g.simd, t)
             _moe_rows_k1!(g.gu1, t, sl.data, off0, rb, g.xp, (col - 1) * g.ff, j, jend)
+        elseif g.simd && t == GGML_TYPE_IQ3_S && Sys.ARCH === :x86_64
+            _dot_iq3s_q8k_rows_avx2!(g.gu, (col - 1) * g.ff, sl.data, off0, rb, g.xq, j, jend)
         else
             @inbounds for jj in j:jend
                 g.gu[jj, col] =
@@ -355,6 +733,8 @@ function (g::_MoeDownChunk)(c::Int)
         off0 = _quant_expert_off0(g.down, e)
         if _moe_k1_prep(g.simd, t)
             _moe_rows_k1!(g.dn1, t, g.down.data, off0, rb, g.hp[k], (k - 1) * g.h, j, jend)
+        elseif g.simd && t == GGML_TYPE_IQ3_S && Sys.ARCH === :x86_64
+            _dot_iq3s_q8k_rows_avx2!(g.dn, (k - 1) * g.h, g.down.data, off0, rb, g.hq[k], j, jend)
         else
             xq = g.hq[k]
             @inbounds for jj in j:jend
@@ -784,16 +1164,22 @@ function _moe_float_micro(wb::Vector{Float32}, len::Int, P::Vector{Float32}, np:
     return a
 end
 
-# R IQ2_XS rows from `woff` (stride rb) against the n columns of P, into
-# ob[(r - 1) * n + i]: each row is decoded once, then reused by every tile.
-function _moe_float_block_iq2xs!(
-    ob::Vector{Float32}, wb::Vector{Float32}, w, woff::Int, rb::Int,
+# R decoded rows (row r at wb[r*len+1 : (r+1)*len]) against the n columns of P,
+# into ob[(r - 1) * n + i]: each row is decoded once, then reused by every tile.
+function _moe_float_block!(
+    ob::Vector{Float32}, wb::Vector{Float32}, t::Int32, w, woff::Int, rb::Int,
     P::Vector{Float32}, n::Int, len::Int, ::Val{R}, ob0::Int=0,
 ) where {R}
     np = _moe_float_npad(n)
-    nb = div(len, QK_K)
-    for r in 0:(R-1)
-        _moe_float_decode_iq2xs!(wb, r * len, w, woff + r * rb, nb)
+    if t == GGML_TYPE_IQ2_XS
+        nb = div(len, QK_K)
+        for r in 0:(R-1)
+            _moe_float_decode_iq2xs!(wb, r * len, w, woff + r * rb, nb)
+        end
+    else
+        for r in 0:(R-1)
+            _ggml_dequant!(view(wb, (r*len+1):(r*len+len)), w, woff + r * rb, t, len)
+        end
     end
     @inbounds for c0 in 0:_MOE_FLOAT_TILE:(n-1)
         a = _moe_float_micro(wb, len, P, np, c0, Val(R))
@@ -805,29 +1191,29 @@ function _moe_float_block_iq2xs!(
     return ob
 end
 
-# Rows per decode block of the IQ2_XS float kernel.
+# Rows per decode block of the float-x prefill kernel.
 const _MOE_FLOAT_ROWS = 8
 
-# nr IQ2_XS rows from `woff` (stride rb) against P's n columns into
+# nr rows of type `t` from `woff` (stride rb) against P's n columns into
 # ob[(r - 1) * n + i], in blocks of 8, then 4, 2 and 1 rows.
-function _moe_float_rows_iq2xs!(
-    ob::Vector{Float32}, wb::Vector{Float32}, w, woff::Int, rb::Int, nr::Int,
+function _moe_float_rows!(
+    ob::Vector{Float32}, wb::Vector{Float32}, t::Int32, w, woff::Int, rb::Int, nr::Int,
     P::Vector{Float32}, n::Int, len::Int,
 )
     r = 0
     while r < nr
         k = nr - r
         if k >= 8
-            _moe_float_block_iq2xs!(ob, wb, w, woff + r * rb, rb, P, n, len, Val(8), r * n)
+            _moe_float_block!(ob, wb, t, w, woff + r * rb, rb, P, n, len, Val(8), r * n)
             r += 8
         elseif k >= 4
-            _moe_float_block_iq2xs!(ob, wb, w, woff + r * rb, rb, P, n, len, Val(4), r * n)
+            _moe_float_block!(ob, wb, t, w, woff + r * rb, rb, P, n, len, Val(4), r * n)
             r += 4
         elseif k >= 2
-            _moe_float_block_iq2xs!(ob, wb, w, woff + r * rb, rb, P, n, len, Val(2), r * n)
+            _moe_float_block!(ob, wb, t, w, woff + r * rb, rb, P, n, len, Val(2), r * n)
             r += 2
         else
-            _moe_float_block_iq2xs!(ob, wb, w, woff + r * rb, rb, P, n, len, Val(1), r * n)
+            _moe_float_block!(ob, wb, t, w, woff + r * rb, rb, P, n, len, Val(1), r * n)
             r += 1
         end
     end
@@ -936,8 +1322,8 @@ function (g::_MoePrefillGateUp)(c::Int)
             t = sl.ggml_type
             rb = _qrow_bytes(t, sl.ne0)
             off0 = _quant_expert_off0(sl, e)
-            if g.floatx && t == GGML_TYPE_IQ2_XS
-                _moe_float_gu_iq2xs!(s, buf, s.cwb[c], sl, t, col, lo, hi, off0 + (row0 + lo - 1) * rb, rb, e, p0, n)
+            if g.floatx && t != GGML_TYPE_IQ4_NL
+                _moe_float_gu!(s, buf, s.cwb[c], sl, t, col, lo, hi, off0 + (row0 + lo - 1) * rb, rb, e, p0, n)
                 continue
             end
             @inbounds for jj in lo:hi
@@ -966,11 +1352,11 @@ end
 
 # Gate/up rows lo:hi of expert e in decode blocks: ob holds _MOE_FLOAT_ROWS
 # rows of n dots, written out with the per-pair path's expression.
-function _moe_float_gu_iq2xs!(s, ob, wb, sl, t, col, lo, hi, woff, rb, e, p0, n)
+function _moe_float_gu!(s, ob, wb, sl, t, col, lo, hi, woff, rb, e, p0, n)
     jj = lo
     @inbounds while jj <= hi
         nr = min(_MOE_FLOAT_ROWS, hi - jj + 1)
-        _moe_float_rows_iq2xs!(ob, wb, sl.data, woff + (jj - lo) * rb, rb, nr, s.edt[e], n, s.h)
+        _moe_float_rows!(ob, wb, t, sl.data, woff + (jj - lo) * rb, rb, nr, s.edt[e], n, s.h)
         for r in 1:nr, i in 1:n
             s.gu[jj+r-1, col, s.pairs[p0+i-1]] = 1.0f0 * ob[(r-1)*n+i] + 0.0f0
         end
@@ -979,11 +1365,11 @@ function _moe_float_gu_iq2xs!(s, ob, wb, sl, t, col, lo, hi, woff, rb, e, p0, n)
     return nothing
 end
 
-function _moe_float_dn_iq2xs!(s, ob, wb, sl, r0, r1, woff, rb, e, p0, n)
+function _moe_float_dn!(s, ob, wb, sl, t, r0, r1, woff, rb, e, p0, n)
     jj = r0
     @inbounds while jj <= r1
         nr = min(_MOE_FLOAT_ROWS, r1 - jj + 1)
-        _moe_float_rows_iq2xs!(ob, wb, sl.data, woff + (jj - r0) * rb, rb, nr, s.edt[e], n, s.ff)
+        _moe_float_rows!(ob, wb, t, sl.data, woff + (jj - r0) * rb, rb, nr, s.edt[e], n, s.ff)
         for r in 1:nr, i in 1:n
             s.dn[jj+r-1, s.pairs[p0+i-1]] = 1.0f0 * ob[(r-1)*n+i] + 0.0f0
         end
@@ -1037,8 +1423,8 @@ function (g::_MoePrefillDown)(c::Int)
         hv = view(s.hg, p0:p1)
         dt = g.packed ? _moe_prefill_table(s, e) : nothing
         off0 = _quant_expert_off0(sl, e)
-        if g.floatx && t == GGML_TYPE_IQ2_XS
-            _moe_float_dn_iq2xs!(s, buf, s.cwb[c], sl, r0, r1, off0 + (r0 - 1) * rb, rb, e, p0, n)
+        if g.floatx && t != GGML_TYPE_IQ4_NL
+            _moe_float_dn!(s, buf, s.cwb[c], sl, t, r0, r1, off0 + (r0 - 1) * rb, rb, e, p0, n)
             return nothing
         end
         @inbounds for jj in r0:r1
@@ -1141,6 +1527,66 @@ function _moe_host_prefill!(
     HT = _moe_prefill_act(floatx, simd, down_s.ggml_type)
     s = _moe_prefill_scratch(size(X, 2), gate_s.ne1, size(X, 1), size(experts, 1), n_exp, XT, HT)
     return _moe_prefill_run!(s, Y, X, experts, weights, live, n_exp, gate_s, up_s, 0, down_s, _cpu_silu, cpu)
+end
+
+"""
+    _moe_host_prefill_f32!(Y, X, experts, weights, live, n_exp, gate_s, up_s, down_s; cpu=Bool[]) -> Y
+
+Float32-activation twin of `_moe_host_prefill!`: decodes every weight row to
+Float32 and dots against unquantized `X` and `SwiGLU` activations, avoiding
+Q8_K rounding discontinuities on hot-expert misses across all quant types.
+"""
+function _moe_host_prefill_f32!(
+    Y::Matrix{Float32},
+    X::Matrix{Float32},
+    experts::Matrix{Int},
+    weights::Matrix{Float32},
+    live::Vector{Bool},
+    n_exp::Int,
+    gate_s::GgufQuantSlice,
+    up_s::GgufQuantSlice,
+    down_s::GgufQuantSlice;
+    cpu::Vector{Bool}=Bool[],
+)
+    s = _moe_prefill_scratch(
+        size(X, 2), gate_s.ne1, size(X, 1), size(experts, 1), n_exp,
+        Vector{Float32}, Vector{Float32},
+    )
+    return _moe_prefill_run!(s, Y, X, experts, weights, live, n_exp, gate_s, up_s, 0, down_s, _cpu_silu, cpu)
+end
+
+function _q4x_moe_f32!(
+    y::Matrix{Float32},
+    x::Matrix{Float32},
+    router,
+    gate_s::GgufQuantSlice,
+    up_s::GgufQuantSlice,
+    down_s::GgufQuantSlice,
+    n_used::Int,
+)
+    seq, h = size(x)
+    n_exp = size(router, 1)
+    fill!(y, 0.0f0)
+    experts = Matrix{Int}(undef, n_used, seq)
+    wts = Matrix{Float32}(undef, n_used, seq)
+    live = fill(false, seq)
+    if seq == 1
+        logits = Vector{Float32}(undef, n_exp)
+        order = Vector{Int}(undef, n_exp)
+        live[1] = _moe_route_token!(experts, wts, 1, x, router, logits, order, n_used)
+        live[1] || return y
+        xf = Float32[x[1, i] for i in 1:h]
+        yrow = zeros(Float32, h)
+        _moe_host_experts_f32!(
+            yrow, xf, view(experts, :, 1), view(wts, :, 1), n_used, gate_s, up_s, down_s,
+        )
+        @inbounds for i in 1:h
+            y[1, i] = yrow[i]
+        end
+        return y
+    end
+    _moe_route_tokens!(experts, wts, live, x, router, n_used, Float32)
+    return _moe_host_prefill_f32!(y, x, experts, wts, live, n_exp, gate_s, up_s, down_s)
 end
 
 # The grouped pass over one batch of tokens, with `s` already sized for it:

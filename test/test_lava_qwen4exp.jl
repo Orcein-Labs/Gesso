@@ -223,6 +223,148 @@ else
             _lq4_check(worst, "attn core", dev, ref)
         end
 
+        @testset "subgroup GQA attention core HD=256 (all 4 lanes)" begin
+            NH2, NKV2, HD2, T2, p02 = 4, 2, 256, 4, 5
+            L2 = p02 + T2
+            grp2 = NH2 ÷ NKV2
+            q2 = randn(rng, Float32, T2, NH2 * HD2)
+            K2 = randn(rng, Float32, L2, NKV2 * HD2)
+            V2 = randn(rng, Float32, L2, NKV2 * HD2)
+            ref2 = zeros(Float64, T2, NH2 * HD2)
+            for h in 0:(NH2-1), t in 1:T2
+                kb = (h ÷ grp2) * HD2
+                lim = p02 + t
+                sc = [sum(Float64(q2[t, h*HD2+d]) * K2[u, kb+d] for d in 1:HD2) / sqrt(HD2) for u in 1:lim]
+                wts = exp.(sc .- maximum(sc))
+                wts ./= sum(wts)
+                for d in 1:HD2
+                    ref2[t, h*HD2+d] = sum(wts[u] * V2[u, kb+d] for u in 1:lim)
+                end
+            end
+            dev2 = _lq4_ext._q4x_dev_attn_core(_lq4_dev(q2), _lq4_dev(K2), _lq4_dev(V2), p02, NH2, NKV2, HD2)
+            _lq4_check(worst, "attn core hd256", dev2, ref2)
+        end
+
+        @testset "multi-token tiled GEMV fast path (T = 2, 8, 12)" begin
+            nrows, ne0 = 32, 256
+            nblk = nrows * (ne0 >> 5)
+            raw_q8 = rand(rng, UInt8, 34 * nblk)
+            for b in 0:(nblk-1)
+                d = Float16((rand(rng) * 0.1 + 0.01) * (rand(rng) < 0.5 ? -1 : 1))
+                raw_q8[(34*b+1):(34*b+2)] .= reinterpret(UInt8, [d])
+            end
+            qm8 = _lq4_inf.QuantMatrix(raw_q8, 0, _lq4_inf.GGML_TYPE_Q8_0, ne0, nrows, div(ne0, 32) * 34, Int64(32))
+            W64 = Float64.(_lq4_inf._quant_host_f32(qm8))
+            dq8 = _lq4_ext._lq_upload(qm8)
+            for Tm in (2, 8, 12)
+                X = randn(rng, Float32, Tm, ne0) .* 0.1f0
+                Y = Lava.LavaArray{Float32}(zeros(Float32, Tm, nrows))
+                _lq4_ext._lq_matmul_fast!(Y, _lq4_dev(X), dq8)
+                _lq4_check(worst, "q8 tiled T=$Tm", Y, Float64.(X) * transpose(W64))
+            end
+
+            # Split-K Q8_0 (nrows=260, ne0=2048) parity
+            nr_sk, ne_sk = 260, 2048
+            nb_sk = nr_sk * (ne_sk >> 5)
+            raw_sk = rand(rng, UInt8, 34 * nb_sk)
+            for b in 0:(nb_sk-1)
+                d = Float16((rand(rng) * 0.05 + 0.005) * (rand(rng) < 0.5 ? -1 : 1))
+                raw_sk[(34*b+1):(34*b+2)] .= reinterpret(UInt8, [d])
+            end
+            qmsk = _lq4_inf.QuantMatrix(raw_sk, 0, _lq4_inf.GGML_TYPE_Q8_0, ne_sk, nr_sk, div(ne_sk, 32) * 34, Int64(32))
+            Wsk64 = Float64.(_lq4_inf._quant_host_f32(qmsk))
+            dqsk = _lq4_ext._lq_upload(qmsk)
+            for Tm in (1, 8, 12, 16)
+                Xs = randn(rng, Float32, Tm, ne_sk) .* 0.1f0
+                Ys = Lava.LavaArray{Float32}(zeros(Float32, Tm, nr_sk))
+                _lq4_ext._lq_matmul_fast!(Ys, _lq4_dev(Xs), dqsk)
+                _lq4_check(worst, "q8 splitk T=$Tm", Ys, Float64.(Xs) * transpose(Wsk64))
+            end
+        end
+
+        @testset "subgroup RMS (nw=256, 2048), dk=128 GDN fast F32, and subgroup gnorm" begin
+            for (nw, ncols) in ((256, 1024), (2048, 8192))
+                xr = randn(rng, Float32, 8, ncols)
+                for w in (1f0 .+ 0.1f0 .* randn(rng, Float32, nw),
+                          1f0 .+ 0.1f0 .* randn(rng, Float32, ncols))
+                    ref = _lq4_inf._q4x_group_rms(xr, nw, w, cfg.eps)
+                    dev = _lq4_ext._q4x_dev_group_rms(_lq4_dev(xr), nw, _lq4_dev(w), cfg.eps)
+                    _lq4_check(worst, "group_rms_sg nw=$nw w=$(length(w))", dev, ref)
+                end
+            end
+
+            seqg, nkg, nvg, dkg, dvg = 6, 2, 4, 128, 128
+            qg = randn(rng, Float32, seqg, nkg, dkg)
+            kg = randn(rng, Float32, seqg, nkg, dkg)
+            vg = randn(rng, Float32, seqg, nvg, dvg)
+            gg = -0.2f0 .* abs.(randn(rng, Float32, seqg, nvg))
+            bg = 0.2f0 .+ 0.6f0 .* rand(rng, Float32, seqg, nvg)
+            s0 = 0.05f0 .* randn(rng, Float32, nvg, dkg, dvg)
+            scpu = copy(s0); sgpu = _lq4_dev(s0)
+            ocpu = zeros(Float32, seqg, nvg, dvg); ogpu = Lava.LavaArray{Float32}(zeros(Float32, seqg, nvg, dvg))
+            _lq4_inf._cpu_gated_delta_rule!(ocpu, qg, kg, vg, gg, bg, scpu; l2norm=true, v_head_tiled=true)
+            _lq4_ext._q4x_gdn_fast!(ogpu, _lq4_dev(qg), _lq4_dev(kg), _lq4_dev(vg), _lq4_dev(gg), _lq4_dev(bg), sgpu;
+                                    l2norm=true, v_head_tiled=true)
+            _lq4_check(worst, "gdn_fast dk=128 out", ogpu, ocpu)
+            _lq4_check(worst, "gdn_fast dk=128 state", sgpu, scpu)
+
+            zg = randn(rng, Float32, seqg, nvg * dvg)
+            nwg = 1f0 .+ 0.1f0 .* randn(rng, Float32, dvg)
+            mref = _lq4_inf._q4x_group_rms(reshape(permutedims(ocpu, (1, 3, 2)), seqg, nvg * dvg), dvg, nwg, cfg.eps, zg)
+            mdev = Lava.LavaArray{Float32}(zeros(Float32, seqg, nvg * dvg))
+            rpw = _lq4_ext._LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+            _lq4_ext._q4x_gdn_gnorm_sg_kernel!(_lq4_ext.KA.get_backend(ogpu))(
+                mdev, ogpu, _lq4_dev(zg), _lq4_dev(nwg), nvg, dvg, seqg, Float32(cfg.eps), true;
+                ndrange=_lq4_ext._LQ8_LANES * cld(seqg * nvg, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,),
+            )
+            _lq4_check(worst, "gdn_gnorm_sg dv=128", mdev, mref)
+
+            # GPU router split-k + top-k parity vs _moe_route_token!
+            n_exp_r, ne_r, nu_r = 256, 2048, 8
+            Rw = randn(rng, Float32, n_exp_r, ne_r) .* 0.1f0
+            rt_dev = Lava.LavaArray{Float32}(vec(Matrix{Float32}(transpose(Rw))))
+            for Tr in (1, 4, 8, 12, 16)
+                xr = randn(rng, Float32, Tr, ne_r)
+                xd = _lq4_dev(xr)
+                xt = Tr >= 2 ? _lq4_ext._lq_get_xt(xd) : xd
+                be_r = _lq4_ext.KA.get_backend(xd)
+                need = Tr * (1 + 2 * nu_r)
+                bar = Lava.LavaArray{UInt32}(undef, need; unified=true)
+                host = Vector{UInt32}(undef, need)
+                t0 = 1
+                while t0 <= Tr
+                    rem = Tr - t0 + 1
+                    vb, step = (rem >= 16 || (rem >= 9 && Tr <= 16 && size(xt, 2) >= t0 + 15)) ? (Val(16), 16) :
+                               rem >= 8 ? (Val(8), 8) :
+                               rem >= 4 ? (Val(4), 4) :
+                               rem >= 2 ? (Val(2), 2) : (Val(1), 1)
+                    cnt = min(step, rem)
+                    part = _lq4_ext._lq_scratch(Float32, :q4x_rt_part, (n_exp_r * 4 * step,))
+                    lgt = _lq4_ext._lq_scratch(Float32, :q4x_rt_log, (n_exp_r * step,))
+                    rpw_r = _lq4_ext._LQ8_LANES ÷ Int(Lava.device_subgroup_size())
+                    _lq4_ext._q4x_f32_sk_xt_kernel!(be_r)(
+                        part, rt_dev, xt, t0, ne_r, n_exp_r, vb, Val(4);
+                        ndrange=_lq4_ext._LQ8_LANES * cld(n_exp_r * 4, rpw_r), workgroupsize=(_lq4_ext._LQ8_LANES,),
+                    )
+                    _lq4_ext._q4x_route_topk_kernel!(be_r)(
+                        bar, lgt, part, n_exp_r, nu_r, t0, cnt, vb, Val(4);
+                        ndrange=32 * cnt, workgroupsize=(32,),
+                    )
+                    t0 += step
+                end
+                Lava.copy_buffer!(:download, bar.buf[], Ptr{UInt8}(pointer(host)), need * 4; offset=bar.offset)
+                ex_c = Matrix{Int}(undef, nu_r, Tr); wt_c = Matrix{Float32}(undef, nu_r, Tr)
+                lg_c = Vector{Float32}(undef, n_exp_r); ord_c = Vector{Int}(undef, n_exp_r)
+                for t in 1:Tr
+                    _lq4_inf._moe_route_token!(ex_c, wt_c, t, xr, Rw, lg_c, ord_c, nu_r)
+                    b = (t - 1) * (1 + 2 * nu_r)
+                    @test host[b+1] == UInt32(1)
+                    @test [Int(host[b+1+k]) for k in 1:nu_r] == ex_c[:, t]
+                    @test maximum(abs, [reinterpret(Float32, host[b+1+nu_r+k]) for k in 1:nu_r] .- wt_c[:, t]) <= 1.0e-5
+                end
+            end
+        end
+
         println("per-op worst relative errors:")
         _lq4_print(worst)
     end
@@ -390,6 +532,208 @@ else
             end
             println("real model worst relative errors:")
             _lq4_print(worst)
+        end
+    end
+
+    @testset "GESSO_DISABLE=hot_experts T=1 vs T=8 IQ3_XXS & F32 parity" begin
+        rng = MersenneTwister(20261212)
+        kv = _q4x_toy_kv()
+        kv["qwen4exp.block_count"] = 1
+        kv["qwen4exp.embedding_length"] = 256
+        kv["qwen4exp.expert_count"] = 4
+        kv["qwen4exp.expert_used_count"] = 2
+        kv["qwen4exp.expert_feed_forward_length"] = 256
+        kv["qwen4exp.expert_shared_feed_forward_length"] = 256
+        kv["qwen4exp.ple.layers"] = Int[]
+        cfg = _lq4_inf.qwen4exp_config(kv)
+        NE, FF, NEXP = cfg.n_embd, 256, cfg.n_exp
+        ty = _lq4_inf.GGML_TYPE_IQ3_XXS
+        bsz = _lq4_inf._iq_block_bytes(ty)
+        function mk_iq3xxs(ne0, ne1)
+            bpe = div(ne0, 256) * ne1 * bsz
+            raw = rand(rng, UInt8, NEXP * bpe)
+            for blk in 0:(NEXP*div(ne0, 256)*ne1-1)
+                bits = reinterpret(UInt16, Float16(0.002f0))
+                raw[blk*bsz+1] = UInt8(bits & 0xff)
+                raw[blk*bsz+2] = UInt8(bits >> 8)
+            end
+            return _lq4_inf.GgufQuantSlice(raw, 0, ty, NEXP, ne0, ne1, bpe, Int64(256))
+        end
+        cache = Dict{String,Any}(
+            "blk.0.ffn_gate_inp.weight" => 0.2f0 .* randn(rng, Float32, NEXP, NE),
+            "blk.0.ffn_gate_exps.weight" => mk_iq3xxs(NE, FF),
+            "blk.0.ffn_up_exps.weight" => mk_iq3xxs(NE, FF),
+            "blk.0.ffn_down_exps.weight" => mk_iq3xxs(FF, NE),
+            "blk.0.ffn_gate_shexp.weight" => 0.05f0 .* randn(rng, Float32, FF, NE),
+            "blk.0.ffn_up_shexp.weight" => 0.05f0 .* randn(rng, Float32, FF, NE),
+            "blk.0.ffn_down_shexp.weight" => 0.05f0 .* randn(rng, Float32, NE, FF),
+            "blk.0.ffn_gate_inp_shexp.weight" => 0.1f0 .* randn(rng, Float32, NE),
+        )
+        m = _lq4_inf.Qwen4expModel(cfg, Dict{String, Tuple{Any, _lq4_inf.GgufTensorInfo}}(), cache)
+        dm = _lq4_inf.qwen4exp_device(_lq4_lava, m)
+        xh = randn(rng, Float32, 8, NE) .* 0.1f0
+
+        y_cpu_1, y_cpu_8 = withenv("GESSO_DISABLE" => "hot_experts") do
+            @test !_lq4_ext._q4x_lhot_enabled()
+            o1 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh[1:1, :]), nothing))
+            o8 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+            o1, o8
+        end
+        @test maximum(abs, y_cpu_8[1, :] .- y_cpu_1[1, :]) < 1.0e-4
+
+        # Red control: mutating row 1 input exceeds tolerance
+        xh_bad = copy(xh); xh_bad[1, 1] += 1.0f0
+        y_bad = withenv("GESSO_DISABLE" => "hot_experts") do
+            Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh_bad[1:1, :]), nothing))
+        end
+        @test maximum(abs, y_bad[1, :] .- y_cpu_1[1, :]) > 1.0e-4
+
+        # Hot-experts GPU (cold/mixed and warm/hits) vs CPU F32 parity (< 1e-4)
+        _lq4_ext.release_lava_hot_experts!()
+        y_hot_1 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh[1:1, :]), nothing))
+        y_hot_8 = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+        y_hot_8_warm = Array(_lq4_ext._q4x_dev_ffn(dm, 0, _lq4_dev(xh), nothing))
+        @test maximum(abs, y_hot_1[1, :] .- y_cpu_1[1, :]) < 1.0e-4
+        @test maximum(abs, y_hot_8 .- y_cpu_8) < 1.0e-4
+        @test maximum(abs, y_hot_8_warm .- y_cpu_8) < 1.0e-4
+        _lq4_ext.release_lava_hot_experts!()
+    end
+
+    @testset "fused Q8_0 hc_mix (T = 1, 2, 4, 8, 12) + dense u32 IQ3_S/IQ2_S/IQ3_XXS GEMV parity" begin
+        rng = MersenneTwister(20261213)
+        NE, HC = 2048, 4
+        function mk_q8_hc(ne0, nrows)
+            nb = ne0 >> 5
+            raw = rand(rng, UInt8, nrows * nb * 34)
+            for blk in 0:(nrows*nb-1)
+                off = blk * 34
+                bits = reinterpret(UInt16, Float16(0.01f0))
+                raw[off+1] = UInt8(bits & 0xff); raw[off+2] = UInt8(bits >> 8)
+            end
+            qm = _lq4_inf.QuantMatrix(raw, 0, _lq4_inf.GGML_TYPE_Q8_0, ne0, nrows, nb * 34, Int64(32))
+            return _lq4_ext._lq_upload(qm)
+        end
+        dn_w = mk_q8_hc(NE * HC, 260)
+        up_w = mk_q8_hc(256, NE * HC)
+        nw = _lq4_dev(randn(rng, Float32, NE * HC) .* 0.1f0 .+ 1.0f0)
+        be = _lq4_ext.KA.get_backend(nw)
+        for Th in (1, 2, 4, 8, 12)
+            x = _lq4_dev(randn(rng, Float32, Th, NE * HC) .* 0.2f0)
+            xn = Lava.LavaArray{Float32}(undef, Th, NE * HC)
+            di = Lava.LavaArray{Float32}(undef, Th, 260)
+            lo_ref = Lava.LavaArray{Float32}(undef, Th, 256)
+            inj_ref = Lava.LavaArray{Float32}(undef, Th, HC)
+            gate = Lava.LavaArray{Float32}(undef, Th, NE * HC)
+            mix_ref = Lava.LavaArray{Float32}(undef, Th, NE)
+            _lq4_ext._q4x_dev_group_rms!(xn, x, NE, nw, 1.0f-6)
+            xt1 = Th >= 2 ? _lq4_ext._lq_get_xt(xn) : xn
+            _lq4_ext._q4x_gemm!(di, xn, dn_w; xt=xt1)
+            _lq4_ext._q4x_run!(_lq4_ext._q4x_hc_split_silu_kernel!, di, Th * 260, lo_ref, inj_ref, di, 256, HC, Th)
+            xt2 = Th >= 2 ? _lq4_ext._lq_get_xt(lo_ref) : lo_ref
+            _lq4_ext._q4x_gemm!(gate, lo_ref, up_w; xt=xt2)
+            _lq4_ext._q4x_run!(_lq4_ext._q4x_hc_mix_kernel!, mix_ref, Th * NE, mix_ref, xn, gate, Th, NE, HC)
+
+            lo_new = Lava.LavaArray{Float32}(undef, Th, 256)
+            inj_new = Lava.LavaArray{Float32}(undef, Th, HC)
+            mix_new = Lava.LavaArray{Float32}(undef, Th, NE)
+            _lq4_ext._q4x_dev_group_rms!(xn, x, NE, nw, 1.0f-6)
+            if Th == 1
+                rpw = _lq4_ext._LQ8_LANES ÷ 32
+                _lq4_ext._q4x_hc_dn_inj_split_q8_t1_kernel!(be)(lo_new, inj_new, dn_w.qs, dn_w.d, xn, 256, HC, NE * HC, 260;
+                    ndrange=_lq4_ext._LQ8_LANES * cld(260, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,))
+                _lq4_ext._q4x_hc_up_mix_q8_t1_kernel!(be)(mix_new, up_w.qs, up_w.d, lo_new, xn, NE, HC;
+                    ndrange=_lq4_ext._LQ8_LANES * cld(NE, rpw), workgroupsize=(_lq4_ext._LQ8_LANES,))
+            else
+                t0 = 1
+                while t0 <= Th
+                    rem = Th - t0 + 1
+                    tb = rem <= 4 ? Val(4) : Val(8)
+                    step = rem <= 4 ? 4 : 8
+                    _lq4_ext._q4x_hc_dn_inj_split_q8_shmem_kernel!(be)(lo_new, inj_new, dn_w.qs, dn_w.d, xn, 256, HC, NE * HC, 260, Th, t0, tb;
+                        ndrange=256 * cld(260, 8), workgroupsize=(256,))
+                    _lq4_ext._q4x_hc_up_mix_q8_shmem_kernel!(be)(mix_new, up_w.qs, up_w.d, lo_new, xn, NE, HC, Th, t0, tb;
+                        ndrange=256 * cld(NE, 8), workgroupsize=(256,))
+                    t0 += step
+                end
+            end
+            Lava.KernelAbstractions.synchronize(_lq4_ext.KALava())
+            @test maximum(abs, Array(lo_new) .- Array(lo_ref)) < 1.0e-4
+            @test maximum(abs, Array(inj_new) .- Array(inj_ref)) < 1.0e-4
+            @test maximum(abs, Array(mix_new) .- Array(mix_ref)) < 1.0e-4
+        end
+
+        for (ty, bsz) in ((_lq4_inf.GGML_TYPE_IQ3_S, 110), (_lq4_inf.GGML_TYPE_IQ2_S, 82), (_lq4_inf.GGML_TYPE_IQ3_XXS, 98))
+            ne0, nrows = 512, 64
+            rb = (ne0 >> 8) * bsz
+            raw = rand(rng, UInt8, nrows * rb)
+            for blk in 0:(nrows*(ne0>>8)-1)
+                bits = reinterpret(UInt16, Float16(0.01f0))
+                raw[blk*bsz+1] = UInt8(bits & 0xff); raw[blk*bsz+2] = UInt8(bits >> 8)
+            end
+            qm = _lq4_inf.QuantMatrix(raw, 0, ty, ne0, nrows, rb, Int64(256))
+            W64 = Float64.(_lq4_inf._quant_host_f32(qm))
+            dq = _lq4_ext._lq_upload(qm)
+            @test dq.data_u32 !== nothing
+            for Td in (1, 4, 8)
+                X = randn(rng, Float32, Td, ne0) .* 0.1f0
+                Y = Lava.LavaArray{Float32}(zeros(Float32, Td, nrows))
+                _lq4_ext._lq_matmul_fast!(Y, _lq4_dev(X), dq)
+                Lava.KernelAbstractions.synchronize(_lq4_ext.KALava())
+                ref = Float64.(X) * transpose(W64)
+                @test maximum(abs, Float64.(Array(Y)) .- ref) <= 1.0e-3 * max(1.0, maximum(abs, ref))
+            end
+        end
+    end
+
+    @testset "Unlock 1+2: GESSO_NCMOE static split + Lava.capture T=1 parity & submit/flush counters" begin
+        cfg = _lq4_inf.qwen4exp_config(_q4x_toy_kv())
+        m = _q4x_toy_model(cfg)
+        dm = _lq4_inf.qwen4exp_device(_lq4_lava, m)
+        cst = _lq4_inf.Qwen4expState(cfg)
+        dst = _lq4_inf.qwen4exp_device_state(dm)
+
+        # Prefill 3 tokens, then decode 4 T=1 tokens under GESSO_NCMOE + Lava.capture
+        old_ncmoe = get(ENV, "GESSO_NCMOE", nothing)
+        old_cap = get(ENV, "GESSO_Q4X_CAPTURE", nothing)
+        try
+            ENV["GESSO_NCMOE"] = "2"
+            ENV["GESSO_Q4X_CAPTURE"] = "1"
+            prefill = [5, 17, 2]
+            rc0 = _lq4_inf.qwen4exp_forward!(m, cst, prefill)
+            rd0 = _lq4_inf.qwen4exp_forward!(dm, dst, prefill)
+            _, rel0 = _lq4_err(rd0, rc0)
+            @test rel0 <= 1.0e-4
+
+            ctx = Lava.vk_context()
+            for (step, tok) in enumerate((1, 4, 30, 8))
+                sub0 = ctx.diag.submit_counter[]
+                fl0 = ctx.diag.flush_counter[]
+                dp0 = ctx.diag.total_dispatches[]
+                rc = _lq4_inf.qwen4exp_forward!(m, cst, [tok])
+                rd = _lq4_inf.qwen4exp_forward!(dm, dst, [tok])
+                lc = _lq4_inf.qwen4exp_logits(m, rc)
+                ld = _lq4_inf.qwen4exp_logits(dm, rd)
+                _, rel_r = _lq4_err(rd, rc)
+                _, rel_l = _lq4_err(reshape(ld, 1, :), reshape(lc, 1, :))
+                @test rel_r <= 1.0e-4
+                @test rel_l <= 1.0e-4
+                @test argmax(ld) == argmax(lc)
+                if step >= 2
+                    # Captured replay emits 0 layer dispatches (only 1 copy + logits!)
+                    @test dst.t1_cap isa _lq4_ext.Q4XT1Capture
+                    @test ctx.diag.flush_counter[] > fl0
+                    @test ctx.diag.submit_counter[] >= sub0
+                    @test (ctx.diag.total_dispatches[] - dp0) <= 16
+                end
+            end
+
+            # Goblin P1 guard: when st.pos >= max_ctx (qsa_top_k), _q4x_build_t1_capture! returns nothing cleanly
+            dst_oob = _lq4_inf.qwen4exp_device_state(dm)
+            dst_oob.pos = max(cfg.qsa_top_k, 2048)
+            @test _lq4_ext._q4x_build_t1_capture!(dm, dst_oob, cfg.n_layer, 2, 0) === nothing
+        finally
+            old_ncmoe === nothing ? delete!(ENV, "GESSO_NCMOE") : (ENV["GESSO_NCMOE"] = old_ncmoe)
+            old_cap === nothing ? delete!(ENV, "GESSO_Q4X_CAPTURE") : (ENV["GESSO_Q4X_CAPTURE"] = old_cap)
         end
     end
 end

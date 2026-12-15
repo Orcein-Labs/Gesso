@@ -282,6 +282,10 @@ module Op
     const OpReorderThreadWithHitObjectNV              = UInt16(5279)
     const OpReorderThreadWithHintNV                   = UInt16(5280)
     const OpTypeHitObjectNV                           = UInt16(5281)
+    # SPV_KHR_integer_dot_product (Vulkan 1.3 core)
+    const OpSDot                                      = UInt16(4450)
+    const OpUDot                                      = UInt16(4451)
+    const OpSUDot                                     = UInt16(4452)
 end
 
 # ---- Capabilities ----
@@ -333,6 +337,8 @@ module Cap
     # grammar (5383).  Earlier guesses (5288 / 5247) collided with
     # ComputeDerivativeGroupQuadsKHR and were invalid respectively.
     const ShaderInvocationReorderNV     = UInt32(5383)
+    const DotProductInput4x8BitPacked   = UInt32(6018)
+    const DotProduct                    = UInt32(6019)
 end
 
 # ---- Storage Classes ----

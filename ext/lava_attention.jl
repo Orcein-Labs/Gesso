@@ -205,6 +205,169 @@ function _lava_attn_decode!(
     return true
 end
 
+# Batched multi-token (head, t) online-softmax split & combine kernels reading Q[t, h, :]
+# and writing attn[t, h, :] directly with causal bound K_t = base + t - 1 (and optional SWA).
+@kernel cpu=false function _lava_attn_split_multi_kernel!(
+    part,
+    q,
+    kc,
+    ks,
+    vc,
+    vs,
+    group::Int,
+    base::Int,
+    window::Int,
+    scale::Float32,
+    d::Int,
+    n_heads::Int,
+    nsplit::Int,
+)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    s = (g - 1) % nsplit + 1
+    ht = (g - 1) ÷ nsplit
+    h = ht % n_heads + 1
+    t = ht ÷ n_heads + 1
+    hk = div(h - 1, group) + 1
+    K_t = base + t - 1
+    k_lo = (window > 0 && window < K_t) ? (K_t - window) : 0
+    Kw = K_t - k_lo
+    k0 = (s - 1) * _LAVA_ATTN_TILE
+    kn = clamp(Kw - k0, 0, _LAVA_ATTN_TILE)
+
+    sq = @localmem Float32 (_LAVA_ATTN_DMAX,)
+    acc = @localmem Float32 (_LAVA_ATTN_DMAX,)
+    sp = @localmem Float32 (_LAVA_ATTN_TILE,)
+    pmax = @localmem Float32 (_LAVA_ATTN_LANES,)
+    psum = @localmem Float32 (_LAVA_ATTN_LANES,)
+    for j in tl:_LAVA_ATTN_LANES:d
+        sq[j] = q[t, h, j]
+        acc[j] = Float32(0)
+    end
+    @synchronize
+    m = Float32(-Inf)
+    l = Float32(0)
+    for t0 in 0:_LAVA_ATTN_TILE:(kn-1)
+        n = min(_LAVA_ATTN_TILE, kn - t0)
+        lmax = Float32(-Inf)
+        for i in tl:_LAVA_ATTN_LANES:n
+            u = k_lo + k0 + t0 + i
+            x = Float32(0)
+            for j in 1:d
+                x += sq[j] * _lava_kv_at(kc, ks, u, hk, j)
+            end
+            x *= scale
+            sp[i] = x
+            lmax = max(lmax, x)
+        end
+        pmax[tl] = lmax
+        @synchronize
+        tmax = pmax[1]
+        for i in 2:_LAVA_ATTN_LANES
+            tmax = max(tmax, pmax[i])
+        end
+        m_new = max(m, tmax)
+        alpha = exp(m - m_new)
+        lsum = Float32(0)
+        for i in tl:_LAVA_ATTN_LANES:n
+            p = exp(sp[i] - m_new)
+            sp[i] = p
+            lsum += p
+        end
+        psum[tl] = lsum
+        @synchronize
+        tsum = psum[1]
+        for i in 2:_LAVA_ATTN_LANES
+            tsum += psum[i]
+        end
+        l = l * alpha + tsum
+        m = m_new
+        for j in tl:_LAVA_ATTN_LANES:d
+            piece = Float32(0)
+            for i in 1:n
+                piece += sp[i] * _lava_kv_at(vc, vs, k_lo + k0 + t0 + i, hk, j)
+            end
+            acc[j] = acc[j] * alpha + piece
+        end
+        @synchronize
+    end
+    for j in tl:_LAVA_ATTN_LANES:d
+        part[s, h, t, 2+j] = acc[j]
+    end
+    if tl == 1
+        part[s, h, t, 1] = m
+        part[s, h, t, 2] = l
+    end
+end
+
+@kernel cpu=false function _lava_attn_combine_multi_kernel!(attn, part, nsplit::Int, d::Int, n_heads::Int)
+    tl = @index(Local, Linear)
+    g = @index(Group, Linear)
+    h = (g - 1) % n_heads + 1
+    t = (g - 1) ÷ n_heads + 1
+    M = Float32(-Inf)
+    for s in 1:nsplit
+        M = max(M, part[s, h, t, 1])
+    end
+    L = Float32(0)
+    for s in 1:nsplit
+        L += exp(part[s, h, t, 1] - M) * part[s, h, t, 2]
+    end
+    inv = Float32(1) / L
+    for j in tl:_LAVA_ATTN_LANES:d
+        num = Float32(0)
+        for s in 1:nsplit
+            num += exp(part[s, h, t, 1] - M) * part[s, h, t, 2+j]
+        end
+        attn[t, h, j] = num * inv
+    end
+end
+
+function _lava_attn_decode_multi!(
+    attn::Lava.LavaArray,
+    q::Lava.LavaArray,
+    kc::Lava.LavaArray,
+    vc::Lava.LavaArray,
+    n_heads::Int,
+    d_head::Int,
+    group::Int,
+    base::Int,
+    T::Int,
+    window::Int;
+    shared=nothing,
+)
+    d_head <= _LAVA_ATTN_DMAX || return false
+    K_max = base + T - 1
+    Kw_max = (window > 0 && window < K_max) ? window : K_max
+    Kw_max >= 1 || return false
+    nsplit = cld(Kw_max, _LAVA_ATTN_TILE)
+    part_shape = (nsplit, n_heads, T, d_head + 2)
+    part = if shared === nothing
+        Lava.LavaArray{Float32}(undef, part_shape...)
+    else
+        buf = get(shared, :attn_part_multi, nothing)
+        if buf === nothing || size(buf) != part_shape
+            buf = Lava.LavaArray{Float32}(undef, part_shape...)
+            shared[:attn_part_multi] = buf
+        end
+        buf
+    end
+    backend = KA.get_backend(attn)
+    scale = Float32(1 / sqrt(d_head))
+    _lava_attn_split_multi_kernel!(backend)(
+        part, q, kc, kc, vc, vc,
+        Int(group), Int(base), Int(window), scale, Int(d_head), Int(n_heads), Int(nsplit);
+        ndrange=nsplit * n_heads * T * _LAVA_ATTN_LANES,
+        workgroupsize=(_LAVA_ATTN_LANES,),
+    )
+    _lava_attn_combine_multi_kernel!(backend)(
+        attn, part, Int(nsplit), Int(d_head), Int(n_heads);
+        ndrange=n_heads * T * _LAVA_ATTN_LANES,
+        workgroupsize=(_LAVA_ATTN_LANES,),
+    )
+    return true
+end
+
 # Sliding-window decode: the query at position K reads rows (K-window+1):K, the
 # rows the reference `_window_mask!` leaves unmasked. Same kernels, start row
 # K-window. GESSO_DISABLE=window_fused restores the reference per-head path.
@@ -233,24 +396,22 @@ end
 function Gesso.Inference._window_backend_ok(::LavaBackend, tensors, gdn_conv, gdn_rec)
     blocks = tensors isa NamedTuple && haskey(tensors, :blocks) ? tensors.blocks : ()
     isempty(blocks) && return false
-    for (bi, bt) in enumerate(blocks)
-        mx = Gesso.Inference._block_mixer(bt)
-        mx === :short_convolution && return false
-        haskey(bt, :sandwich_norm) && return false
-        haskey(bt, :gemma4_layer) && return false
-        haskey(bt, :wrouter) && return false
+    for (bi, blk) in enumerate(blocks)
+        mx = Gesso.Inference._block_mixer(blk)
+        haskey(blk, :gemma4_layer) && return false
+        haskey(blk, :wrouter) && return false
         if mx === :linear_attention
             conv = gdn_conv[bi]
             rec = gdn_rec[bi]
             (conv isa Lava.LavaArray{Float32, 2} && rec isa Lava.LavaArray{Float32, 3}) ||
                 return false
-            (haskey(bt, :wgdn_conv) && bt.wgdn_conv.storage isa Lava.LavaArray{Float32}) ||
+            (haskey(blk, :wgdn_conv) && blk.wgdn_conv.storage isa Lava.LavaArray{Float32}) ||
                 return false
-            (haskey(bt, :wgdn_A_log) && bt.wgdn_A_log.storage isa Lava.LavaArray{Float32}) ||
+            (haskey(blk, :wgdn_A_log) && blk.wgdn_A_log.storage isa Lava.LavaArray{Float32}) ||
                 return false
-            (haskey(bt, :wgdn_dt_bias) && bt.wgdn_dt_bias.storage isa Lava.LavaArray{Float32}) ||
+            (haskey(blk, :wgdn_dt_bias) && blk.wgdn_dt_bias.storage isa Lava.LavaArray{Float32}) ||
                 return false
-            (haskey(bt, :wgdn_norm) && bt.wgdn_norm.storage isa Lava.LavaArray{Float32}) ||
+            (haskey(blk, :wgdn_norm) && blk.wgdn_norm.storage isa Lava.LavaArray{Float32}) ||
                 return false
         end
     end
@@ -468,100 +629,108 @@ function Gesso.Inference._window_attn_rows_device!(
     window = G._block_window(bt)
     kb = KA.get_backend(Qw)
     total_qh = n_heads * d_head
-    qt = T == 1 ? Qw : G._window_shared(W.q, shared, :attn_q1, (1, n_heads, d_head))
-    at = T == 1 ? Aw : G._window_shared(W.q, shared, :attn_a1, (1, n_heads, d_head))
-    for t in 1:T
-        K = base + t - 1
-        if T > 1
-            _lava_copy_3d_row_in_kernel!(kb)(
-                qt,
-                Qw,
-                Int(t),
-                n_heads,
-                d_head,
-                total_qh;
-                ndrange=total_qh,
-                workgroupsize=_LAVA_WG1,
-            )
-        end
-        ok = if window > 0 && window < K
-            _attention_decode_window_device!(
-                cpu,
-                at,
-                qt,
-                kc[bi].storage,
-                vc[bi].storage,
-                n_heads,
-                d_head,
-                group,
-                K,
-                window,
-            )
-        else
-            _attention_decode_device!(
-                cpu,
-                at,
-                qt,
-                kc[bi].storage,
-                vc[bi].storage,
-                n_heads,
-                d_head,
-                group,
-                K,
-            )
-        end
-        if !ok
-            kd = G._kv_dense(kc[bi].storage, K)
-            vd = G._kv_dense(vc[bi].storage, K)
-            k_full = if group == 1
-                Activation(; shape=(K, n_kv_heads, d_head), storage=kd)
-            else
-                ks = G._window_shared(W.q, shared, :attn_kf, (K, n_heads, d_head))
-                ka = Activation(; shape=(K, n_heads, d_head), storage=ks)
-                _repeat_heads!(ka, Activation(; shape=(K, n_kv_heads, d_head), storage=kd), group)
-                ka
+    multi_ok = T > 1 && _lava_window_fused() &&
+        kc[bi].storage isa Lava.LavaArray && vc[bi].storage isa Lava.LavaArray &&
+        _lava_attn_decode_multi!(
+            Aw, Qw, kc[bi].storage, vc[bi].storage,
+            n_heads, d_head, group, base, T, window; shared,
+        )
+    if !multi_ok
+        qt = T == 1 ? Qw : G._window_shared(W.q, shared, :attn_q1, (1, n_heads, d_head))
+        at = T == 1 ? Aw : G._window_shared(W.q, shared, :attn_a1, (1, n_heads, d_head))
+        for t in 1:T
+            K = base + t - 1
+            if T > 1
+                _lava_copy_3d_row_in_kernel!(kb)(
+                    qt,
+                    Qw,
+                    Int(t),
+                    n_heads,
+                    d_head,
+                    total_qh;
+                    ndrange=total_qh,
+                    workgroupsize=_LAVA_WG1,
+                )
             end
-            v_full = if group == 1
-                Activation(; shape=(K, n_kv_heads, d_head), storage=vd)
+            ok = if window > 0 && window < K
+                _attention_decode_window_device!(
+                    cpu,
+                    at,
+                    qt,
+                    kc[bi].storage,
+                    vc[bi].storage,
+                    n_heads,
+                    d_head,
+                    group,
+                    K,
+                    window,
+                )
             else
-                vs = G._window_shared(W.q, shared, :attn_vf, (K, n_heads, d_head))
-                va = Activation(; shape=(K, n_heads, d_head), storage=vs)
-                _repeat_heads!(va, Activation(; shape=(K, n_kv_heads, d_head), storage=vd), group)
-                va
+                _attention_decode_device!(
+                    cpu,
+                    at,
+                    qt,
+                    kc[bi].storage,
+                    vc[bi].storage,
+                    n_heads,
+                    d_head,
+                    group,
+                    K,
+                )
             end
-            sc = zeros_like((1, K))
-            sp = zeros_like((1, K))
-            _attention_heads!(
-                cpu,
-                at,
-                Activation(; shape=(1, K), storage=sc),
-                Activation(; shape=(1, K), storage=sp),
-                qt,
-                k_full.storage,
-                v_full.storage,
-                n_heads,
-                d_head,
-                1,
-                K,
-                wl;
-                window,
-            )
-            G._release_storage!(sc)
-            G._release_storage!(sp)
-            kd === kc[bi].storage || G._release_storage!(kd)
-            vd === vc[bi].storage || G._release_storage!(vd)
-        end
-        if T > 1
-            _lava_copy_3d_row_out_kernel!(kb)(
-                Aw,
-                Int(t),
-                at,
-                n_heads,
-                d_head,
-                total_qh;
-                ndrange=total_qh,
-                workgroupsize=_LAVA_WG1,
-            )
+            if !ok
+                kd = G._kv_dense(kc[bi].storage, K)
+                vd = G._kv_dense(vc[bi].storage, K)
+                k_full = if group == 1
+                    Activation(; shape=(K, n_kv_heads, d_head), storage=kd)
+                else
+                    ks = G._window_shared(W.q, shared, :attn_kf, (K, n_heads, d_head))
+                    ka = Activation(; shape=(K, n_heads, d_head), storage=ks)
+                    _repeat_heads!(ka, Activation(; shape=(K, n_kv_heads, d_head), storage=kd), group)
+                    ka
+                end
+                v_full = if group == 1
+                    Activation(; shape=(K, n_kv_heads, d_head), storage=vd)
+                else
+                    vs = G._window_shared(W.q, shared, :attn_vf, (K, n_heads, d_head))
+                    va = Activation(; shape=(K, n_heads, d_head), storage=vs)
+                    _repeat_heads!(va, Activation(; shape=(K, n_kv_heads, d_head), storage=vd), group)
+                    va
+                end
+                sc = zeros_like((1, K))
+                sp = zeros_like((1, K))
+                _attention_heads!(
+                    cpu,
+                    at,
+                    Activation(; shape=(1, K), storage=sc),
+                    Activation(; shape=(1, K), storage=sp),
+                    qt,
+                    k_full.storage,
+                    v_full.storage,
+                    n_heads,
+                    d_head,
+                    1,
+                    K,
+                    wl;
+                    window,
+                )
+                G._release_storage!(sc)
+                G._release_storage!(sp)
+                kd === kc[bi].storage || G._release_storage!(kd)
+                vd === vc[bi].storage || G._release_storage!(vd)
+            end
+            if T > 1
+                _lava_copy_3d_row_out_kernel!(kb)(
+                    Aw,
+                    Int(t),
+                    at,
+                    n_heads,
+                    d_head,
+                    total_qh;
+                    ndrange=total_qh,
+                    workgroupsize=_LAVA_WG1,
+                )
+            end
         end
     end
     _merge_heads!(

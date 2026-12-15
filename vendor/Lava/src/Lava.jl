@@ -26,6 +26,7 @@ public fft, fft!, rfft, rfft!, fftany!, fftmixed!, stft, hannwindow,
 export set_dispatch_logging!, get_dispatch_log
 export concurrent_dispatch_group, concurrent_indirect_group
 export verify_gpu_av
+export sdot4, udot4, sudot4
 
 # Graphics exports
 export GraphicsPipeline, Rasterizer, TrianglePipeline, LinePipeline
@@ -323,6 +324,7 @@ function dump_state(; io::IO=stdout)
         println(io, "Free cmd bufs: $(length(bq.free_cmd_bufs))")
         ctx === nothing || println(io, "CB split threshold: $(ctx.default_bq.cb_split_threshold)")
     end
+    println(io, "Submits: $(ctx === nothing ? 0 : ctx.diag.submit_counter[])")
     println(io, "Flushes: $(ctx === nothing ? 0 : ctx.diag.flush_counter[])")
     println(io, "Total dispatches: $(ctx === nothing ? 0 : ctx.diag.total_dispatches[])")
     ctx === nothing || println(io, "Dispatch logging: $(ctx.diag.dispatch_logging)")
