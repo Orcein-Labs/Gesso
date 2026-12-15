@@ -79,8 +79,17 @@ const AMDGPUBackend = KADeviceBackend{ROCBackend}
 KADeviceBackend{ROCBackend}() = KADeviceBackend(ROCBackend())
 
 _require_functional(::Any) = nothing
+function _amdgpu_device_available()::Bool
+    AMDGPU.functional() || return false
+    try
+        return !isempty(AMDGPU.devices())
+    catch err
+        err isa AMDGPU.HIP.HIPError && return false
+        rethrow()
+    end
+end
 function _require_functional(::ROCBackend)
-    AMDGPU.functional() && return nothing
+    _amdgpu_device_available() && return nothing
     throw(
         gesso_error(
             ERR_RESOURCE_LIMIT,

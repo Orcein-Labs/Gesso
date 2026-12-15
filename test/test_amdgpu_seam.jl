@@ -65,7 +65,7 @@ else
         @test Gesso.supports(Gesso.AMDGPUBackend, :matmul) == true
         @test Gesso.supports(Gesso.AMDGPUBackend, :rmsnorm) == true
 
-        if Main.AMDGPU.functional()
+        if _AMDX._amdgpu_device_available()
             @test _skip("a functional ROCm device is present — the no-device failure test does not apply")
         else
             err = try

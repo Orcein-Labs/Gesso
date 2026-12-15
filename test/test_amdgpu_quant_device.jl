@@ -17,7 +17,7 @@ if !isdefined(@__MODULE__, :_skip)
     end
 end
 
-if !AMDGPU_LOADED || AMDGPU_EXT === nothing || !Main.AMDGPU.functional()
+if !AMDGPU_LOADED || AMDGPU_EXT === nothing || !AMDGPU_EXT._amdgpu_device_available()
     @test _skip("no functional ROCm device — AMDGPU device quant tests skipped")
 else
     @testset "amdgpu quant kernels on device vs KA CPU" begin
